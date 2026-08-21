@@ -614,3 +614,97 @@ data:
       ],
       "schemaVersion": 39
     }
+  experiment-hypothesis.json: |
+    {
+      "uid": "experiment-hypothesis",
+      "title": "Experiment Hypothesis",
+      "version": 1,
+      "editable": true,
+      "time": { "from": "now-30m", "to": "now" },
+      "refresh": "10s",
+      "annotations": {
+        "list": [
+          {
+            "name": "expctl phases",
+            "enable": true,
+            "iconColor": "purple",
+            "datasource": { "type": "datasource", "uid": "grafana" },
+            "target": { "limit": 100, "matchAny": false, "tags": ["expctl"], "type": "tags" }
+          }
+        ]
+      },
+      "templating": {
+        "list": [
+          {
+            "name": "service",
+            "type": "query",
+            "datasource": { "type": "prometheus", "uid": "prometheus" },
+            "query": "label_values(http_server_requests_total, service)",
+            "includeAll": true,
+            "multi": true,
+            "current": { "selected": true, "text": "All", "value": "$__all" },
+            "refresh": 2
+          }
+        ]
+      },
+      "panels": [
+        {
+          "id": 1,
+          "title": "E2E proxy — frontend ingress latency (30s windows; zeus e2e is the authoritative ledger)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "h": 9, "w": 24, "x": 0, "y": 0 },
+          "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+          "targets": [
+            { "refId": "A", "expr": "histogram_quantile(0.50, sum(rate(http_server_request_duration_seconds_bucket{service=\"frontend\"}[30s])) by (le))", "legendFormat": "p50" },
+            { "refId": "B", "expr": "histogram_quantile(0.95, sum(rate(http_server_request_duration_seconds_bucket{service=\"frontend\"}[30s])) by (le))", "legendFormat": "p95" },
+            { "refId": "C", "expr": "histogram_quantile(0.99, sum(rate(http_server_request_duration_seconds_bucket{service=\"frontend\"}[30s])) by (le))", "legendFormat": "p99" }
+          ]
+        },
+        {
+          "id": 2,
+          "title": "Ingress p99 by service",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "h": 9, "w": 12, "x": 0, "y": 9 },
+          "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+          "targets": [
+            { "refId": "A", "expr": "histogram_quantile(0.99, sum(rate(http_server_request_duration_seconds_bucket{service=~\"$service\"}[30s])) by (le, service))", "legendFormat": "{{service}}" }
+          ]
+        },
+        {
+          "id": 3,
+          "title": "Egress p95 by service (frozen edge goes flat under replay)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "h": 9, "w": 12, "x": 12, "y": 9 },
+          "fieldConfig": { "defaults": { "unit": "s" }, "overrides": [] },
+          "targets": [
+            { "refId": "A", "expr": "histogram_quantile(0.95, sum(rate(http_client_request_duration_seconds_bucket{service=~\"$service\"}[30s])) by (le, service))", "legendFormat": "{{service}}" }
+          ]
+        },
+        {
+          "id": 4,
+          "title": "Cache-box records / hits / misses (rate; approximate ledger — verdicts use SDK fidelity)",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "h": 9, "w": 12, "x": 0, "y": 18 },
+          "targets": [
+            { "refId": "A", "expr": "sum(rate(atropos_cachebox_records_total[30s])) by (service)", "legendFormat": "{{service}} record" },
+            { "refId": "B", "expr": "sum(rate(atropos_cachebox_hits_total[30s])) by (service)", "legendFormat": "{{service}} hit" },
+            { "refId": "C", "expr": "sum(rate(atropos_cachebox_misses_total[30s])) by (service)", "legendFormat": "{{service}} MISS" }
+          ]
+        },
+        {
+          "id": 5,
+          "title": "Fault injections (rate) — must step only inside fault phases",
+          "type": "timeseries",
+          "datasource": { "type": "prometheus", "uid": "prometheus" },
+          "gridPos": { "h": 9, "w": 12, "x": 12, "y": 18 },
+          "targets": [
+            { "refId": "A", "expr": "sum(rate(atropos_fault_injections_total[30s])) by (service)", "legendFormat": "{{service}}" }
+          ]
+        }
+      ],
+      "schemaVersion": 39
+    }
