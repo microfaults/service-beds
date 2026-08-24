@@ -2,7 +2,7 @@ module github.com/microservices-demo-go/emailservice
 
 go 1.25.6
 
-require git.ucsc.edu/microfaults/atropos-go v0.1.1
+require git.ucsc.edu/microfaults/atropos-go v0.1.2
 
 require (
 	github.com/beorn7/perks v1.0.1 // indirect
