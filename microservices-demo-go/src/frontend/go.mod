@@ -4,7 +4,7 @@ go 1.25.6
 
 require (
 	cloud.google.com/go/compute/metadata v0.9.0
-	git.ucsc.edu/microfaults/atropos-go v0.1.0
+	git.ucsc.edu/microfaults/atropos-go v0.1.1
 	github.com/go-playground/validator/v10 v10.30.1
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/mux v1.8.1

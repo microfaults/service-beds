@@ -18,6 +18,8 @@ cloud.google.com/go/storage v1.56.0 h1:iixmq2Fse2tqxMbWhLWC9HfBj1qdxqAmiK8/eqtsL
 cloud.google.com/go/storage v1.56.0/go.mod h1:Tpuj6t4NweCLzlNbw9Z9iwxEkrSem20AetIeH/shgVU=
 git.ucsc.edu/microfaults/atropos-go v0.1.0 h1:y9VJaNGPkbQT4wGAw2DUYnaBI9xpM1C7y72gafc0TJ8=
 git.ucsc.edu/microfaults/atropos-go v0.1.0/go.mod h1:ax1BqKmIfDSP2tLzYq1ji/TEV+M5UQWicTPN7wG6Gzg=
+git.ucsc.edu/microfaults/atropos-go v0.1.1 h1:Q9EfNnQ5lbjSpoOpn3eXck1fsLWdRvOprt8HkDOisck=
+git.ucsc.edu/microfaults/atropos-go v0.1.1/go.mod h1:ax1BqKmIfDSP2tLzYq1ji/TEV+M5UQWicTPN7wG6Gzg=
 github.com/GoogleCloudPlatform/opentelemetry-operations-go/detectors/gcp v1.31.0 h1:DHa2U07rk8syqvCge0QIGMCE1WxGj9njT44GH7zNJLQ=
 github.com/GoogleCloudPlatform/opentelemetry-operations-go/detectors/gcp v1.31.0/go.mod h1:P4WPRUkOhJC13W//jWpyfJNDAIpvRbAUIYLX/4jtlE0=
 github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.53.0 h1:owcC2UnmsZycprQ5RfRgjydWhuoxg71LUfyiQdijZuM=
