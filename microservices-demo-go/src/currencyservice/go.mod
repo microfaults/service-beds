@@ -3,7 +3,7 @@ module github.com/GoogleCloudPlatform/microservices-demo/src/currencyservice
 go 1.25.6
 
 require (
-	git.ucsc.edu/microfaults/atropos-go v0.1.2
+	git.ucsc.edu/microfaults/atropos-go v0.1.3
 	github.com/sirupsen/logrus v1.9.4
 )
 

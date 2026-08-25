@@ -4,7 +4,7 @@ go 1.25.6
 
 require (
 	cloud.google.com/go/profiler v0.4.3
-	git.ucsc.edu/microfaults/atropos-go v0.1.2
+	git.ucsc.edu/microfaults/atropos-go v0.1.3
 	github.com/google/uuid v1.6.0
 	github.com/sirupsen/logrus v1.9.4
 )
