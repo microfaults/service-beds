@@ -150,16 +150,6 @@ func (cs *checkoutService) handlePlaceOrder(w http.ResponseWriter, r *http.Reque
 
 	log.Infof("[PlaceOrder] user_id=%q user_currency=%q", req.UserID, req.UserCurrency)
 
-	// Publish checkout request to Kafka (fire-and-forget).
-	if cs.kafkaEnabled {
-		payload, err := json.Marshal(req)
-		if err != nil {
-			log.Warnf("failed to marshal checkout request for Kafka: %v", err)
-		} else if err := cs.kafkaProducer.Publish("checkout-requests", req.UserID, payload); err != nil {
-			log.Warnf("failed to publish checkout request to Kafka: %v", err)
-		}
-	}
-
 	orderID, err := uuid.NewUUID()
 	if err != nil {
 		log.Errorf("failed to generate order uuid: %v", err)
@@ -214,6 +204,42 @@ func (cs *checkoutService) handlePlaceOrder(w http.ResponseWriter, r *http.Reque
 		log.Warnf("failed to send order confirmation to %q: %+v", req.Email, err)
 	} else {
 		log.Infof("order confirmation email sent to %q", req.Email)
+	}
+
+	// Publish the completed order to Kafka (fire-and-forget, non-blocking).
+	// Topic and schema match orderservice's consumer: order.completed /
+	// OrderCompletedEvent. The old code published the raw PlaceOrderRequest
+	// to "checkout-requests" at handler entry — a topic nothing consumes,
+	// before the order even existed (exp11).
+	if cs.kafkaEnabled {
+		event := struct {
+			OrderID            string              `json:"order_id"`
+			UserID             string              `json:"user_id"`
+			Email              string              `json:"email"`
+			UserCurrency       string              `json:"user_currency"`
+			ShippingTrackingID string              `json:"shipping_tracking_id"`
+			ShippingCost       *models.Money       `json:"shipping_cost"`
+			ShippingAddress    *models.Address     `json:"shipping_address"`
+			Items              []*models.OrderItem `json:"items"`
+			TransactionID      string              `json:"transaction_id"`
+			Timestamp          string              `json:"timestamp"`
+		}{
+			OrderID:            orderResult.OrderID,
+			UserID:             req.UserID,
+			Email:              req.Email,
+			UserCurrency:       req.UserCurrency,
+			ShippingTrackingID: orderResult.ShippingTrackingID,
+			ShippingCost:       orderResult.ShippingCost,
+			ShippingAddress:    orderResult.ShippingAddress,
+			Items:              orderResult.Items,
+			TransactionID:      txID,
+			Timestamp:          time.Now().UTC().Format(time.RFC3339),
+		}
+		if payload, err := json.Marshal(event); err != nil {
+			log.Warnf("failed to marshal order.completed event: %v", err)
+		} else {
+			cs.kafkaProducer.Publish("order.completed", orderResult.OrderID, payload)
+		}
 	}
 
 	resp := &models.PlaceOrderResponse{Order: orderResult}
