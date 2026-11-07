@@ -1,0 +1,40 @@
+# Lab deployment on the k3s host: the base plus
+#   - image tags :lab (imported by scripts/lab-images.sh; a tag other than
+#     latest makes the pull policy IfNotPresent),
+#   - the atropos-agent DaemonSet (resource faults in the app's cgroup),
+#   - recommendationservice behind the atroposd sidecar (transparent capture).
+#
+#   cp ../../kubernetes-manifests/lab.env.example ../../kubernetes-manifests/lab.env   # once; set MAC_GATEWAY_ADDR
+#   kubectl apply -k microservices-demo-go/overlays/lab
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../kubernetes-manifests
+  - atropos-agent-daemonset.yaml
+images:
+  - name: adservice
+    newTag: lab
+  - name: cartservice
+    newTag: lab
+  - name: checkoutservice
+    newTag: lab
+  - name: currencyservice
+    newTag: lab
+  - name: emailservice
+    newTag: lab
+  - name: frontend
+    newTag: lab
+  - name: paymentservice
+    newTag: lab
+  - name: productcatalogservice
+    newTag: lab
+  - name: recommendationservice
+    newTag: lab
+  - name: shippingservice
+    newTag: lab
+  - name: shoppingassistantservice
+    newTag: lab
+patches:
+  - path: recommendationservice-sidecar.yaml
+  - path: recommendationservice-service.yaml
+  - path: prometheus-scrape-recommendationservice.yaml
