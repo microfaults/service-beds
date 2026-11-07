@@ -1,6 +1,6 @@
 # Observability stack: k3s agent → Mac gateway
 
-Topology (2026-10-30): the k3s host (`K3S_HOST`, 10.0.0.250) runs manteion,
+Topology (2026-10-30): the k3s host (`$K3S_HOST`; the example value is 10.0.0.250) runs manteion,
 the Go bed, Prometheus (NodePort 30090), a collector **agent** DaemonSet
 (`otel-collector`, Service ports 4317/4318/8888), the atroposd sidecar on
 recommendationservice (control port 16020) and the atropos-agent DaemonSet.
@@ -35,7 +35,7 @@ cluster, `K3S_SSH` and a real `MAC_GATEWAY_ADDR`; section 1 and
 cp -n observability/mac/.env.example observability/mac/.env
 cp -n microservices-demo-go/kubernetes-manifests/lab.env.example microservices-demo-go/kubernetes-manifests/lab.env
 ipconfig getifaddr en0          # this Mac's LAN address → MAC_GATEWAY_ADDR in BOTH files
-$EDITOR observability/mac/.env microservices-demo-go/kubernetes-manifests/lab.env   # also K3S_SSH=user@10.0.0.250 in .env
+$EDITOR observability/mac/.env microservices-demo-go/kubernetes-manifests/lab.env   # also K3S_SSH=user@$K3S_HOST in .env (example value 10.0.0.250)
 set -a; source observability/mac/.env; set +a
 ssh "$K3S_SSH" 'sudo cat /etc/rancher/k3s/k3s.yaml' | sed "s/127.0.0.1/$K3S_HOST/" > ~/.kube/k3s-lab.yaml
 export KUBECONFIG=~/.kube/k3s-lab.yaml
@@ -95,7 +95,11 @@ kubectl get pods
 (adservice … shoppingassistantservice) plus `atroposd:lab`, `atropos-init:lab`
 and `atropos-agent:lab` from the atropos-go checkout behind the
 `worktrees/atropos-go` symlink (`ATROPOS_GO` overrides it), and imports them
-into k3s's containerd over `K3S_SSH`; `IMPORT=0` only builds. The overlay
+into k3s's containerd over `K3S_SSH`; `IMPORT=0` only builds, and `ONLY_BED=1`
+builds only the eleven bed images (skipping the three atropos ones). Every bed
+build passes `--build-arg BUILDPLATFORM=linux/<native arch>` so its builder
+stage runs natively (the Dockerfiles' `ARG BUILDPLATFORM=linux/amd64` default
+would force an emulated builder); the images are still `$PLATFORM`. The overlay
 (`microservices-demo-go/overlays/lab`, beside the base, not inside it) pins
 those `:lab` tags, adds the atropos-agent DaemonSet and puts
 recommendationservice behind the atroposd sidecar.
@@ -144,11 +148,12 @@ Expected: `30 200` (the product page calls recommendationservice). Or run zeus a
 
 ## 6. A fault span in Tempo
 
-Arm an inline latency on the sidecar and send traffic **within 30 s**: while
-connected to manteion an `/admin/fault` slot is never confirmed, so the fault
-watchdog drops it after max(3·max(poll interval, long-poll hold), 30 s) — 90 s
-with the defaults — and any earlier desired-state `200` that does not name it
-drops it at once. Then search.
+Arm an inline latency on the sidecar and send traffic right away: while
+connected to manteion an `/admin/fault` slot is never confirmed, so the next
+desired-state `200` that does not name it (at the latest after the ≤ 30 s
+long-poll hold) drops it. The fault watchdog is only the fallback: it drops an
+unconfirmed slot after max(3·max(poll interval, long-poll hold), 30 s) — 90 s
+with the defaults. Then search.
 ```bash
 kubectl port-forward deploy/recommendationservice 16020:16020 >/dev/null 2>&1 &
 for i in $(seq 1 10); do curl -sf localhost:16020/atropos/health >/dev/null && break; sleep 1; done
@@ -222,9 +227,9 @@ cd observability/mac && docker compose start otel-gateway && cd -
 # The agent retries its queue once the gateway is back: poll every 5 s, at most 1 min.
 for i in $(seq 1 12); do
   c=$(curl -s localhost:8888/metrics | grep '^otelcol_receiver_accepted_spans' | head -1)
-  [ -n "$c" ] && break
+  [ -n "$c" ] && [ "$(echo "$c" | awk '{print $NF}' | cut -d. -f1)" -gt 0 ] && break
   sleep 5
-done; echo "$c"                                               # a non-zero count
+done; echo "$c"                                               # a line whose value is > 0
 ```
 The `sleep 60` is the outage itself (long enough for the agent's exporter to
 fail), not a wait for readiness.
