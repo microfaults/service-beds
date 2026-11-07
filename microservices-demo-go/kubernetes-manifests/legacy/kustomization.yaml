@@ -2,10 +2,8 @@
 # gateway + Tempo + Grafana) that the base replaced with a collector *agent*
 # forwarding to the Mac gateway (see observability/README.md).
 #
-# Apply on its own only when the Mac gateway is unavailable:
-#   kubectl apply -k microservices-demo-go/kubernetes-manifests/legacy
-# Its otel-collector.yaml (listed below) owns a Service named
-# otel-collector, so it is mutually exclusive with the base's DaemonSet.
+# Never apply together with the base: both own Service/otel-collector and ConfigMap/otel-collector-conf.
+# Switch over and back (delete the agent first, patch the scrape ConfigMap, restart Prometheus): observability/README.md "Tear-down / legacy".
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:

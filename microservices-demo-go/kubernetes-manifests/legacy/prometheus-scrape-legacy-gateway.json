@@ -1,0 +1,5 @@
+{
+  "data": {
+    "legacy-gateway.yml": "scrape_configs:\n  # The legacy in-cluster collector's spanmetrics (legacy/otel-collector.yaml). Like otel-gateway: no honor_labels, no static service label.\n  - job_name: legacy-gateway\n    static_configs:\n      - targets: ['otel-collector:8889']\n"
+  }
+}
