@@ -1,0 +1,81 @@
+# One scrape job per bed service. honor_labels + a static service label: series
+# that expose their own `service` (http_server_*, http_client_*) keep it; series
+# that do not (atropos_cachebox_*_total, atropos_fault_injections_total,
+# process_*, go_*) gain it, so dashboards can `sum by (service)`.
+# shoppingassistantservice stays unscraped (mock mode), as before.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-scrape-services
+data:
+  adservice.yml: |
+    scrape_configs:
+      - job_name: adservice
+        honor_labels: true
+        static_configs:
+          - targets: ['adservice:9555']
+            labels: {service: adservice}
+  cartservice.yml: |
+    scrape_configs:
+      - job_name: cartservice
+        honor_labels: true
+        static_configs:
+          - targets: ['cartservice:7070']
+            labels: {service: cartservice}
+  checkoutservice.yml: |
+    scrape_configs:
+      - job_name: checkoutservice
+        honor_labels: true
+        static_configs:
+          - targets: ['checkoutservice:5050']
+            labels: {service: checkoutservice}
+  currencyservice.yml: |
+    scrape_configs:
+      - job_name: currencyservice
+        honor_labels: true
+        static_configs:
+          - targets: ['currencyservice:7000']
+            labels: {service: currencyservice}
+  emailservice.yml: |
+    scrape_configs:
+      # Service port is 5000 (targetPort 8080).
+      - job_name: emailservice
+        honor_labels: true
+        static_configs:
+          - targets: ['emailservice:5000']
+            labels: {service: emailservice}
+  frontend.yml: |
+    scrape_configs:
+      - job_name: frontend
+        honor_labels: true
+        static_configs:
+          - targets: ['frontend:80']
+            labels: {service: frontend}
+  paymentservice.yml: |
+    scrape_configs:
+      - job_name: paymentservice
+        honor_labels: true
+        static_configs:
+          - targets: ['paymentservice:50051']
+            labels: {service: paymentservice}
+  productcatalogservice.yml: |
+    scrape_configs:
+      - job_name: productcatalogservice
+        honor_labels: true
+        static_configs:
+          - targets: ['productcatalogservice:3550']
+            labels: {service: productcatalogservice}
+  recommendationservice.yml: |
+    scrape_configs:
+      - job_name: recommendationservice
+        honor_labels: true
+        static_configs:
+          - targets: ['recommendationservice:8080']
+            labels: {service: recommendationservice}
+  shippingservice.yml: |
+    scrape_configs:
+      - job_name: shippingservice
+        honor_labels: true
+        static_configs:
+          - targets: ['shippingservice:50051']
+            labels: {service: shippingservice}

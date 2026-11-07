@@ -29,6 +29,7 @@ resources:
  - shoppingassistantservice.yaml
  - otel-collector.yaml
  - prometheus.yaml
+ - prometheus-scrape-services.yaml
  - kafka.yaml
 # MAC_GATEWAY_ADDR for the collector agent and Prometheus (lab.env is
 # git-ignored; copy lab.env.example first — kustomize refuses to build without it).

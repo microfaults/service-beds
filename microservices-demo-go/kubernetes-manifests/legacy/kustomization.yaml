@@ -4,7 +4,7 @@
 #
 # Apply on its own only when the Mac gateway is unavailable:
 #   kubectl apply -k microservices-demo-go/kubernetes-manifests/legacy
-# Its otel-collector.yaml (added in the next task) owns a Service named
+# Its otel-collector.yaml (listed below) owns a Service named
 # otel-collector, so it is mutually exclusive with the base's DaemonSet.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
