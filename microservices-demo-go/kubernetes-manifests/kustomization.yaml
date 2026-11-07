@@ -30,6 +30,14 @@ resources:
  - otel-collector.yaml
  - prometheus.yaml
  - kafka.yaml
+# MAC_GATEWAY_ADDR for the collector agent and Prometheus (lab.env is
+# git-ignored; copy lab.env.example first — kustomize refuses to build without it).
+configMapGenerator:
+  - name: lab-endpoints
+    envs:
+      - lab.env
+generatorOptions:
+  disableNameSuffixHash: true
 # components:
 # - ../kustomize/components/cymbal-branding
 # - ../kustomize/components/google-cloud-operations
