@@ -237,15 +237,18 @@ an `atropos.*` span, the error traces and 20 % of the rest. Only the exemplars
 of kept traces open a trace in Tempo; outside a fault window about four in
 five answer "trace not found". Click a diamond inside the section-6 fault window.
 ```bash
-curl -s -G "http://$K3S_HOST:$PROM_NODEPORT/api/v1/query_exemplars" \
+EX=$(curl -s -G "http://$K3S_HOST:$PROM_NODEPORT/api/v1/query_exemplars" \
   --data-urlencode 'query=duration_milliseconds_bucket{service_name="frontend"}' \
   --data-urlencode "start=$(($(date +%s)-900))" --data-urlencode "end=$(date +%s)" \
-  | jq -c --arg t "$TRACE_ID" '[.data[].exemplars[] | select(.labels.trace_id == $t)][0].labels'
+  | jq -r '[.data[].exemplars[] | select((.value | tonumber) >= 300)][0].labels.trace_id'); echo "$EX"
+curl -s -o /dev/null -w '%{http_code}\n' "http://localhost:3200/api/traces/$EX"
 ```
-Expected: `{"span_id":"…","trace_id":"<$TRACE_ID>"}`, the exemplar of the
-section-6 trace. A `null` means the bucket's stored exemplar is another
-request of that window (the exposition carries one exemplar per histogram
-bucket); that exemplar's trace is kept too. In Grafana → Dashboards →
+The `>= 300` filter keeps the exemplars of the section-6 fault window (the
+300 ms latency puts their spans at 300 ms or more). Expected: a 32-hex trace
+id, then `200` (Tempo has the trace). The id usually differs from `$TRACE_ID`:
+the exporter keeps one exemplar per bucket per flush, so the stored one is
+often another request of the window, and any fault-window exemplar is a kept
+trace because tail sampling keeps `atropos.fault.*` traces. In Grafana → Dashboards →
 "Boutique Services — RED" → "Span p95 latency (OTel spanmetrics, ms)": exemplar
 diamonds; one inside the section-6 window opens its trace in Tempo. Dashboards → "Experiment
 Hypothesis" → "Fault injections (rate) — must step only inside fault phases"
