@@ -39,6 +39,11 @@ configMapGenerator:
       - lab.env
 generatorOptions:
   disableNameSuffixHash: true
+patches:
+  - path: otel-env-patch.yaml
+    target:
+      kind: Deployment
+      name: ^(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|shoppingassistantservice)$
 # components:
 # - ../kustomize/components/cymbal-branding
 # - ../kustomize/components/google-cloud-operations

@@ -1,0 +1,34 @@
+# Applied by kustomization.yaml to every bed service Deployment (container 0 =
+# server).
+# OTEL_EXPORTER_OTLP_ENDPOINT: the SDK reads it ahead of COLLECTOR_SERVICE_ADDR;
+# a schemeless host:port endpoint means a gRPC collector, here the agent's
+# otel-collector Service.
+# OTEL_LOGS_EXPORTER: the SDK and the sidecar export logs over OTLP by default;
+# otlp restates that default so the choice stays visible in the manifest
+# (none or console would switch the OTLP log export off).
+# ATROPOS_POD_NAME: the SDK reads it as the k8s.pod.name resource attribute and
+# as the fallback instance identity.
+# OTEL_TRACES_SAMPLER: the SDK honours it with a ParentBased default; always_on
+# keeps the load generator's outbound trace flags from suppressing fault spans.
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: OTEL_EXPORTER_OTLP_ENDPOINT
+    value: otel-collector:4317
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: OTEL_LOGS_EXPORTER
+    value: otlp
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: ATROPOS_POD_NAME
+    valueFrom:
+      fieldRef:
+        fieldPath: metadata.name
+- op: add
+  path: /spec/template/spec/containers/0/env/-
+  value:
+    name: OTEL_TRACES_SAMPLER
+    value: always_on
