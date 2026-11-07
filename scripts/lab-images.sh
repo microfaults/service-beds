@@ -26,6 +26,10 @@ PLATFORM="${PLATFORM:-linux/amd64}"
 IMPORT="${IMPORT:-1}"
 ONLY_BED="${ONLY_BED:-0}"
 NATIVE="linux/$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
+# Fail before the 10+ minute build, not after it.
+if [ "$IMPORT" = "1" ]; then
+  : "${K3S_SSH:?set K3S_SSH=user@10.0.0.250 (or IMPORT=0 to build only)}"
+fi
 
 # Same list as microservices-demo-go/run_vendor.sh.
 SERVICES=(adservice cartservice/src checkoutservice currencyservice emailservice frontend
