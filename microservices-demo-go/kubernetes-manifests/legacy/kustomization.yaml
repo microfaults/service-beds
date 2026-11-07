@@ -1,0 +1,14 @@
+# Frozen on 2026-10-30: the single-node in-cluster telemetry stack (collector
+# gateway + Tempo + Grafana) that the base replaced with a collector *agent*
+# forwarding to the Mac gateway (see observability/README.md).
+#
+# Apply on its own only when the Mac gateway is unavailable:
+#   kubectl apply -k microservices-demo-go/kubernetes-manifests/legacy
+# Its otel-collector.yaml (added in the next task) owns a Service named
+# otel-collector, so it is mutually exclusive with the base's DaemonSet.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - tempo.yaml
+  - grafana.yaml
+  - grafana-dashboards.yaml

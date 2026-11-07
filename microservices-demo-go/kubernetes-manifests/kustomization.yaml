@@ -28,10 +28,7 @@ resources:
  - shippingservice.yaml
  - shoppingassistantservice.yaml
  - otel-collector.yaml
- - tempo.yaml
  - prometheus.yaml
- - grafana.yaml
- - grafana-dashboards.yaml
  - kafka.yaml
 # components:
 # - ../kustomize/components/cymbal-branding
