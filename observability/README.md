@@ -19,10 +19,14 @@ Grafana is provisioned: datasource UIDs `prometheus` (the k3s NodePort),
 `boutique-services-red` ("Boutique Services — RED"), `experiment-hypothesis`
 ("Experiment Hypothesis"). The gateway's spanmetrics are `calls_total` and
 `duration_milliseconds_*` (labels `service_name`, `span_name`, `span_kind`,
-`status_code`). Loki stream labels are `service_name`, `service_namespace`,
-`deployment_environment_name` and the k8s names (`k8s_namespace_name`,
-`k8s_pod_name`, `k8s_container_name`, `k8s_deployment_name`,
-`k8s_node_name`); `trace_id` and `span_id` are structured metadata.
+`status_code`). Loki's configured stream labels are `service_name`,
+`service_namespace`, `deployment_environment_name` and the k8s names
+(`k8s_namespace_name`, `k8s_pod_name`, `k8s_container_name`,
+`k8s_deployment_name`, `k8s_node_name`); each is present only when the
+producer sets the resource attribute, and nothing in this lab sets
+`service.namespace` or `deployment.environment.name`. Loki's default index
+labels stay on as well, so the SDK's `service.instance.id` shows up as
+`service_instance_id`. `trace_id` and `span_id` are structured metadata.
 
 All commands run from the repo root on the Mac unless marked otherwise.
 Sections 0 (from the `ssh` line on), 2–9 and the host tear-down need the
@@ -104,13 +108,14 @@ would force an emulated builder); the images are still `$PLATFORM`. The overlay
 those `:lab` tags, adds the atropos-agent DaemonSet and puts
 recommendationservice behind the atroposd sidecar.
 
-**Pending re-sync.** The three atropos images and the overlay's copy of the
+**Pending re-sync.** `scripts/lab-images.sh` builds the three atropos images
+from the beds pin (`worktrees/atropos-beds-pin`, at atropos d39b14b). The SDK
+vendored into the eleven bed modules and the overlay's copy of the
 atropos-agent DaemonSet (`microservices-demo-go/overlays/lab/atropos-agent-daemonset.yaml`)
-come from the beds pin (`worktrees/atropos-beds-pin`, atropos df0886e). When
-the atropos netem plan lands, the pin moves to its final commit, the bed
-modules are re-vendored, the DaemonSet copy is re-synced with the pin and the
-images are rebuilt: after that, rerun `scripts/lab-images.sh` (and re-apply
-the overlay) before following this runbook again.
+are still from atropos df0886e. When the atropos netem plan lands, the pin
+moves to its final commit, the bed modules are re-vendored and the DaemonSet
+copy is re-synced with the pin: after that, rerun `scripts/lab-images.sh`
+(and re-apply the overlay) before following this runbook again.
 
 Expected: every pod `Running`; `otel-collector-*` 1/1, `atropos-agent-*` 1/1,
 `recommendationservice-*` **2/2**, `prometheus-*` 1/1 (its `gateway-sd` init
@@ -142,27 +147,38 @@ carry no `service` label, hence the `service!=""` matcher).
 
 ```bash
 kubectl get svc frontend-external            # EXTERNAL-IP = $K3S_HOST (k3s ServiceLB), PORT 80
-for i in $(seq 1 30); do curl -s -o /dev/null -w '%{http_code}\n' "http://$K3S_HOST/product/OLJCESPC7Z"; done | sort | uniq -c
+FRONTEND="http://$K3S_HOST"
+for i in $(seq 1 30); do curl -s -o /dev/null -w '%{http_code}\n' "$FRONTEND/product/OLJCESPC7Z"; done | sort | uniq -c
 ```
-Expected: `30 200` (the product page calls recommendationservice). Or run zeus against `http://$K3S_HOST/`.
+Expected: `30 200` (the product page calls recommendationservice). Or run zeus against `$FRONTEND/`.
+
+If `EXTERNAL-IP` stays `<pending>`, Traefik (on by default in k3s) already
+holds :80 and ServiceLB cannot bind it. Use the Service's NodePort instead,
+`FRONTEND="http://$K3S_HOST:$(kubectl get svc frontend-external -o jsonpath='{.spec.ports[0].nodePort}')"`,
+or `kubectl port-forward svc/frontend 8080:80 >/dev/null 2>&1 &` with
+`FRONTEND=http://localhost:8080`. Sections 6 and 9 send their traffic to `$FRONTEND`.
 
 ## 6. A fault span in Tempo
 
-Arm an inline latency on the sidecar and send traffic right away: while
-connected to manteion an `/admin/fault` slot is never confirmed, so the next
-desired-state `200` that does not name it (at the latest after the ≤ 30 s
-long-poll hold) drops it. The fault watchdog is only the fallback: it drops an
-unconfirmed slot after max(3·max(poll interval, long-poll hold), 30 s) — 90 s
-with the defaults. Then search.
+Arm an inline latency on the sidecar under the slot id `runbook-latency` and
+send traffic right away. While connected to manteion, `POST /admin/fault`
+never confirms a slot. The first desired-state `200` that does not name the
+slot drops it, but a `200` arrives only when manteion's document changes: a
+`304` applies nothing and keeps the slot. Otherwise the fault watchdog drops
+the unconfirmed slot after max(3·max(poll interval, long-poll hold), 30 s),
+which is 90 s with the defaults. So the block ends by deleting the slot
+explicitly (`DELETE /admin/fault/runbook-latency`): do not go on to section 7
+before that answers `{"active":false}`, or sections 7–9 run with the 300 ms
+fault still armed.
 ```bash
 kubectl port-forward deploy/recommendationservice 16020:16020 >/dev/null 2>&1 &
 for i in $(seq 1 10); do curl -sf localhost:16020/atropos/health >/dev/null && break; sleep 1; done
 curl -s localhost:16020/atropos/health | jq -c '{status, host, capture}'
 # {"status":"connected","host":"sidecar","capture":"transparent"}
 curl -s -X POST localhost:16020/admin/fault -H 'Content-Type: application/json' \
-  -d '{"category":"inline","fault_type":"latency","duration_ms":120000,"params":{"delay":"300ms","jitter":"0ms"}}' | jq -c .active
+  -d '{"id":"runbook-latency","category":"inline","fault_type":"latency","duration_ms":120000,"params":{"delay":"300ms","jitter":"0ms"}}' | jq -c .active
 # true
-for i in $(seq 1 10); do curl -s -o /dev/null -w '%{time_total}\n' "http://$K3S_HOST/product/OLJCESPC7Z"; done   # ≥ 0.3 s each
+for i in $(seq 1 10); do curl -s -o /dev/null -w '%{time_total}\n' "$FRONTEND/product/OLJCESPC7Z"; done   # ≥ 0.3 s each
 # tail_sampling holds a trace for decision_wait (30 s) before Tempo sees it:
 # poll every 5 s, at most 2 min.
 Q='{ name = "atropos.fault.inject" }'
@@ -172,7 +188,7 @@ for i in $(seq 1 24); do
   sleep 5
 done; echo "$n"
 TRACE_ID=$(curl -s -G localhost:3200/api/search --data-urlencode "q=$Q" --data-urlencode 'limit=1' | jq -r '.traces[0].traceID'); echo "$TRACE_ID"
-curl -s -X DELETE localhost:16020/admin/fault | jq -c .
+curl -s -X DELETE localhost:16020/admin/fault/runbook-latency | jq -c .   # before section 7
 ```
 Expected: a count ≥ 1; a 32-hex trace id; `{"active":false}`. In Grafana →
 Explore → Tempo → TraceQL `{ name = "atropos.fault.inject" }`: the span carries
@@ -195,9 +211,17 @@ through the agent's filelog receiver. The frontend's own request lines exist
 only on the stdout path, where the agent parses `trace_id`/`span_id` out of the
 JSON line.
 
-7b. Non-JSON lines are ingested too:
+7b. Non-JSON lines are ingested too. The agent's filelog receiver starts at
+the end of the files that exist at its first poll (`start_at: end`), so
+atroposd's startup lines may already be behind it; restart the pod first so
+they land in a new log file, which is read from its start:
 ```bash
-curl -s -G localhost:3100/loki/api/v1/query_range --data-urlencode 'query={k8s_container_name="atroposd"}' --data-urlencode 'limit=1' | jq '.data.result | length'   # 1
+kubectl rollout restart deploy/recommendationservice && kubectl rollout status deploy/recommendationservice --timeout=180s
+for i in $(seq 1 12); do
+  n=$(curl -s -G localhost:3100/loki/api/v1/query_range --data-urlencode 'query={k8s_container_name="atroposd"}' --data-urlencode 'limit=1' | jq '.data.result | length')
+  [ "${n:-0}" -ge 1 ] && break
+  sleep 5
+done; echo "$n"   # 1
 ```
 7c. No parser errors for JSON lines that lack trace fields (checkoutservice):
 ```bash
@@ -206,14 +230,24 @@ kubectl logs ds/otel-collector --since=10m | grep -c -i 'parse'    # 0
 
 ## 8. An exemplar in Grafana
 
+Spanmetrics records exemplars from every span, before the gateway's tail
+sampling decides what Tempo stores (`observability/mac/otel-gateway/config.yaml`,
+`tail_sampling`): it keeps the traces carrying `atropos.fault.*` attributes or
+an `atropos.*` span, the error traces and 20 % of the rest. Only the exemplars
+of kept traces open a trace in Tempo; outside a fault window about four in
+five answer "trace not found". Click a diamond inside the section-6 fault window.
 ```bash
 curl -s -G "http://$K3S_HOST:$PROM_NODEPORT/api/v1/query_exemplars" \
   --data-urlencode 'query=duration_milliseconds_bucket{service_name="frontend"}' \
-  --data-urlencode "start=$(($(date +%s)-900))" --data-urlencode "end=$(date +%s)" | jq -c '.data[0].exemplars[0].labels'
+  --data-urlencode "start=$(($(date +%s)-900))" --data-urlencode "end=$(date +%s)" \
+  | jq -c --arg t "$TRACE_ID" '[.data[].exemplars[] | select(.labels.trace_id == $t)][0].labels'
 ```
-Expected: `{"span_id":"…","trace_id":"…"}`. In Grafana → Dashboards →
+Expected: `{"span_id":"…","trace_id":"<$TRACE_ID>"}`, the exemplar of the
+section-6 trace. A `null` means the bucket's stored exemplar is another
+request of that window (the exposition carries one exemplar per histogram
+bucket); that exemplar's trace is kept too. In Grafana → Dashboards →
 "Boutique Services — RED" → "Span p95 latency (OTel spanmetrics, ms)": exemplar
-diamonds; clicking one opens the trace in Tempo. Dashboards → "Experiment
+diamonds; one inside the section-6 window opens its trace in Tempo. Dashboards → "Experiment
 Hypothesis" → "Fault injections (rate) — must step only inside fault phases"
 shows a `recommendationservice` series during step 6.
 
@@ -221,8 +255,11 @@ shows a `recommendationservice` series during step 6.
 
 ```bash
 cd observability/mac && docker compose stop otel-gateway && cd -
-sleep 60; kubectl get pods -l app=otel-collector            # still Running, RESTARTS unchanged
+# The outage: 60 s of traffic, so the agent has spans to queue and retry.
+for i in $(seq 1 30); do curl -s -o /dev/null "$FRONTEND/product/OLJCESPC7Z"; sleep 2; done
+kubectl get pods -l app=otel-collector            # still Running, RESTARTS unchanged
 kubectl logs ds/otel-collector --since=1m | grep -c 'Exporting failed'   # ≥ 1
+curl -s "http://$K3S_HOST:$PROM_NODEPORT/api/v1/query" --data-urlencode 'query=up{job="otel-gateway"}' | jq -r '.data.result[0].value[1]'   # 0
 cd observability/mac && docker compose start otel-gateway && cd -
 # The agent retries its queue once the gateway is back: poll every 5 s, at most 1 min.
 for i in $(seq 1 12); do
@@ -231,8 +268,9 @@ for i in $(seq 1 12); do
   sleep 5
 done; echo "$c"                                               # a line whose value is > 0
 ```
-The `sleep 60` is the outage itself (long enough for the agent's exporter to
-fail), not a wait for readiness.
+The traffic loop is the outage itself (60 s, long enough for the agent's
+exporter to fail and for Prometheus to mark the `otel-gateway` target down),
+not a wait for readiness.
 
 ## Validating offline on the Mac
 
@@ -317,11 +355,43 @@ the cluster is up). Tear it down with `docker compose down -v`.
 
 - Mac: `cd observability/mac && docker compose down` (`-v` to drop data).
 - Host: `kubectl delete -k microservices-demo-go/overlays/lab`.
-- In-cluster stack of before (no Mac needed): `kubectl apply -k microservices-demo-go/kubernetes-manifests/legacy` — never together with the base's `otel-collector` DaemonSet.
+
+### Falling back to the in-cluster stack of before (no Mac needed)
+
+The base and `kubernetes-manifests/legacy` both own `Service/otel-collector`
+and `ConfigMap/otel-collector-conf`: never apply them together, and remove the
+agent before applying the legacy stack. The legacy collector exports its
+spanmetrics on `otel-collector:8889`, which the base's Prometheus scrapes only
+once `legacy/prometheus-scrape-legacy-gateway.json` adds the `legacy-gateway`
+job to the `prometheus-scrape-services` ConfigMap. Prometheus runs without
+`--web.enable-lifecycle` and without a config-reload sidecar
+(`kubernetes-manifests/prometheus.yaml`), so it reads a changed scrape file
+only when it restarts; its TSDB (`/prometheus`) is not on a volume, so the
+restart drops the stored history.
+
+Switch over:
+```bash
+kubectl delete -f microservices-demo-go/kubernetes-manifests/otel-collector.yaml   # the agent DaemonSet, its ServiceAccount, ClusterRole, ClusterRoleBinding, ConfigMap and Service
+kubectl apply -k microservices-demo-go/kubernetes-manifests/legacy
+kubectl patch configmap prometheus-scrape-services --type merge --patch-file microservices-demo-go/kubernetes-manifests/legacy/prometheus-scrape-legacy-gateway.json
+kubectl rollout restart deploy/prometheus && kubectl rollout status deploy/prometheus --timeout=180s
+```
+Expected: section 4's target list shows `legacy-gateway up` (`otel-agent` and
+`otel-gateway` are down while the legacy stack runs).
+
+Switch back:
+```bash
+kubectl delete -k microservices-demo-go/kubernetes-manifests/legacy
+kubectl patch configmap prometheus-scrape-services --type json -p '[{"op":"remove","path":"/data/legacy-gateway.yml"}]'
+kubectl apply -k microservices-demo-go/overlays/lab        # or microservices-demo-go/kubernetes-manifests for the base alone
+kubectl rollout restart deploy/prometheus && kubectl rollout status deploy/prometheus --timeout=180s
+```
+The explicit `remove` is needed: a key added by `kubectl patch` is not in the
+ConfigMap's last-applied configuration, so `kubectl apply`'s three-way merge
+leaves it in place.
 
 ## Follow-ups (out of scope here)
 
 - Prometheus `kubernetes_sd_configs` instead of static targets (and a v3.x bump with native OTLP ingest).
 - SDK: an option to silence the stdout half of the log tee when OTLP logs are on, so SDK records stop arriving in Loki twice.
-- `FROM --platform=$BUILDPLATFORM` on the build stage of atropos-go's `deploy/*/Dockerfile`s (atropos netem plan, Task 4), so `atroposd:lab`, `atropos-init:lab` and `atropos-agent:lab` build without amd64 emulation on Apple Silicon (the pending re-sync in section 3).
 - Push `feat/atroposd` and pin a pseudo-version so GitLab `go-verify` can resolve the replace.

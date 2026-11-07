@@ -1,7 +1,8 @@
 # One scrape job per bed service. honor_labels + a static service label: series
-# that expose their own `service` (http_server_*, http_client_*) keep it; series
-# that do not (atropos_cachebox_*_total, atropos_fault_injections_total,
-# process_*, go_*) gain it, so dashboards can `sum by (service)`.
+# that expose their own `service` (http_server_*) keep it; series that do not
+# (http_client_*, labelled method,status_code,target; atropos_cachebox_*_total,
+# atropos_fault_injections_total, process_*, go_*) gain it from the static
+# target label, so dashboards can `sum by (service)`.
 # shoppingassistantservice stays unscraped (mock mode), as before.
 apiVersion: v1
 kind: ConfigMap

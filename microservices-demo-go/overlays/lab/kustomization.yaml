@@ -4,7 +4,8 @@
 #   - the atropos-agent DaemonSet (resource faults in the app's cgroup),
 #   - recommendationservice behind the atroposd sidecar (transparent capture).
 #
-#   cp ../../kubernetes-manifests/lab.env.example ../../kubernetes-manifests/lab.env   # once; set MAC_GATEWAY_ADDR
+# From the repo root:
+#   cp microservices-demo-go/kubernetes-manifests/lab.env.example microservices-demo-go/kubernetes-manifests/lab.env   # once; set MAC_GATEWAY_ADDR
 #   kubectl apply -k microservices-demo-go/overlays/lab
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
