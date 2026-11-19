@@ -1,0 +1,30 @@
+# Lean bed for the public demo on a shared 6-core box, in namespace faults-lab
+# (created with its quota by ../demo-namespace). Compared with overlays/lab it
+# drops Kafka, Service/frontend-external, the atroposd sidecar on
+# recommendationservice, the atropos-agent DaemonSet, the collector's log
+# tailing, hostPath volumes and ClusterRole, the lab-endpoints ConfigMap and
+# the Mac gateway export (the collector exports to nop) and Prometheus's
+# gateway scrape job and NodePort. All eleven services keep atropos in
+# process. Every Deployment uses the Recreate strategy so a rollout never
+# needs quota for two pods at once.
+#
+# `kubectl delete -k` on this overlay removes only the bed: the namespace
+# (owned by ../demo-namespace) and manteion stay in place.
+#
+# From the repo root (the base's generator still needs lab.env; copy it from
+# lab.env.example when absent):
+#   kubectl apply -k microservices-demo-go/overlays/demo
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: faults-lab
+resources:
+  - ../../kubernetes-manifests
+patches:
+  - path: delete-unused.yaml
+  - path: otel-collector.yaml
+  - path: prometheus.yaml
+  - path: resources.yaml
+  - target:
+      kind: Deployment
+    patch: |-
+      [{"op":"add","path":"/spec/strategy","value":{"type":"Recreate"}}]

@@ -1,0 +1,10 @@
+# The faults-lab namespace with its ResourceQuota and LimitRange. Applied on
+# its own, before manteion and the demo overlay of the bed, so that
+# `kubectl delete -k` on either of those leaves the namespace in place.
+#
+# From the repo root:
+#   kubectl apply -k microservices-demo-go/overlays/demo-namespace
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - namespace.yaml

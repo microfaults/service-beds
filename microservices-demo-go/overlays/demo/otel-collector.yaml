@@ -1,0 +1,82 @@
+# The collector receives OTLP from the bed and drops it (exporter nop): the
+# services keep exporting without errors, and nothing leaves the box. No log
+# tailing, so no hostPath, no root and no Kubernetes API access.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: otel-collector-conf
+data:
+  config.yaml: |
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 200
+        spike_limit_mib: 50
+      batch: {}
+
+    exporters:
+      nop: {}
+
+    service:
+      extensions: [health_check]
+      telemetry:
+        metrics:
+          readers:
+            - pull:
+                exporter:
+                  prometheus:
+                    host: 0.0.0.0
+                    port: 8888
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [nop]
+        logs:
+          receivers: [otlp]
+          processors: [memory_limiter, batch]
+          exporters: [nop]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: otel-collector
+spec:
+  template:
+    spec:
+      securityContext:
+        $patch: delete
+      containers:
+        - name: otel-collector
+          env:
+            - name: MAC_GATEWAY_ADDR
+              $patch: delete
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 150m
+              memory: 256Mi
+          volumeMounts:
+            - mountPath: /var/log/pods
+              $patch: delete
+            - mountPath: /var/lib/otelcol
+              $patch: delete
+      volumes:
+        - name: varlogpods
+          $patch: delete
+        - name: otelcol-storage
+          $patch: delete

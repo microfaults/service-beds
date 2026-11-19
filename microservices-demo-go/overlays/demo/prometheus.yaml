@@ -1,0 +1,63 @@
+# Prometheus inside the namespace only: ClusterIP, no Mac gateway job, two
+# days of TSDB on a size-capped emptyDir.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-conf
+data:
+  prometheus.yml: |
+    global:
+      scrape_interval: 10s
+    # One file per bed service (ConfigMap prometheus-scrape-services).
+    scrape_config_files:
+      - /etc/prometheus/scrape.d/*.yml
+    scrape_configs:
+      - job_name: otel-agent
+        static_configs:
+          - targets: ['otel-collector:8888']
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: prometheus
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: gateway-sd
+          $patch: delete
+      containers:
+        - name: prometheus
+          args:
+            - --config.file=/etc/prometheus/config/prometheus.yml
+            - --storage.tsdb.path=/prometheus
+            - --storage.tsdb.retention.time=2d
+            - --enable-feature=exemplar-storage
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              cpu: 300m
+              memory: 1Gi
+          volumeMounts:
+            - mountPath: /etc/prometheus/sd
+              $patch: delete
+            - name: prometheus-data
+              mountPath: /prometheus
+      volumes:
+        - name: prometheus-sd
+          $patch: delete
+        - name: prometheus-data
+          emptyDir:
+            sizeLimit: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: prometheus
+spec:
+  type: ClusterIP
+  ports:
+    - port: 9090
+      nodePort: null
