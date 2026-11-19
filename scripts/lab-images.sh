@@ -39,16 +39,16 @@ images=()
 for svc in "${SERVICES[@]}"; do
   name="${svc%%/*}"
   echo "==> $name:$TAG ($PLATFORM, builder $NATIVE)"
-  docker buildx build --platform "$PLATFORM" --build-arg BUILDPLATFORM="$NATIVE" --load -t "$name:$TAG" "$BED/src/$svc"
+  docker buildx build --platform "$PLATFORM" --provenance=false --build-arg BUILDPLATFORM="$NATIVE" --load -t "$name:$TAG" "$BED/src/$svc"
   images+=("$name:$TAG")
 done
 
 if [ "$ONLY_BED" != "1" ]; then
   pin="$(readlink "$ATROPOS_GO" 2>/dev/null || echo "$ATROPOS_GO")"
   echo "==> atroposd / atropos-init / atropos-agent from $ATROPOS_GO -> $pin @ $(git -C "$ATROPOS_GO" rev-parse --short HEAD)"
-  docker buildx build --platform "$PLATFORM" --load -f "$ATROPOS_GO/deploy/sidecar/Dockerfile"      -t "atroposd:$TAG"      "$ATROPOS_GO"
-  docker buildx build --platform "$PLATFORM" --load -f "$ATROPOS_GO/deploy/sidecar/Dockerfile.init" -t "atropos-init:$TAG"  "$ATROPOS_GO/deploy/sidecar"
-  docker buildx build --platform "$PLATFORM" --load -f "$ATROPOS_GO/deploy/agent/Dockerfile"        -t "atropos-agent:$TAG" "$ATROPOS_GO"
+  docker buildx build --platform "$PLATFORM" --provenance=false --load -f "$ATROPOS_GO/deploy/sidecar/Dockerfile"      -t "atroposd:$TAG"      "$ATROPOS_GO"
+  docker buildx build --platform "$PLATFORM" --provenance=false --load -f "$ATROPOS_GO/deploy/sidecar/Dockerfile.init" -t "atropos-init:$TAG"  "$ATROPOS_GO/deploy/sidecar"
+  docker buildx build --platform "$PLATFORM" --provenance=false --load -f "$ATROPOS_GO/deploy/agent/Dockerfile"        -t "atropos-agent:$TAG" "$ATROPOS_GO"
   images+=("atroposd:$TAG" "atropos-init:$TAG" "atropos-agent:$TAG")
 fi
 

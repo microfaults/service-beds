@@ -37,7 +37,18 @@ Run from the repo root unless noted.
 # Re-vendor every module (tidy + go mod vendor); "add" also writes the local atropos replace:
 (cd microservices-demo-go && python3 manage_replace.py sync)
 
-# Build the 11 bed images plus atroposd, atropos-init and atropos-agent, and import them into k3s:
+# The faults-lab stack (namespace faults-lab: manteion + Postgres, zeus, overlays/demo of the bed).
+# Builds 13 linux/amd64 images tagged with each repo's short HEAD, loads them through a transient
+# image-loader pod (no sudo), applies, waits. Sibling trees default to ../manteion-go, ../zeus-go, ../atropos-go.
+LAB_SSH=<user>@10.0.0.250 MANTEION_GO=... ZEUS_GO=... ATROPOS_GO=... scripts/lab-up.sh all   # = build load apply
+scripts/lab-up.sh render > /tmp/stack.yaml   # offline: retagged, checked stream; budget report on stderr
+LAB_SSH=<user>@10.0.0.250 scripts/lab-up.sh status
+bash scripts/test-lab-pg-secret.sh            # Postgres Secret script against a stub kubectl
+# ALLOW_DIRTY=1 builds the bed from uncommitted changes as <sha>-dirty; the box's Secret
+# manteion-postgres is created once by scripts/lab-pg-secret.sh (exit 3 if its PVC outlived it).
+
+# Build the 11 bed images plus atroposd, atropos-init and atropos-agent, and import them into k3s
+# with sudo. Serves only overlays/lab (images tagged :lab); faults-lab uses lab-up.sh above:
 K3S_SSH=<user>@10.0.0.250 scripts/lab-images.sh   # IMPORT=0 builds only; ONLY_BED=1 skips the atropos images
 
 # Render manifests offline (needs kubernetes-manifests/lab.env, see below):
