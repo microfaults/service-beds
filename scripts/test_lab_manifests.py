@@ -293,7 +293,15 @@ items:
     def test_non_mapping_document_fails(self):
         self.assertTrue(violations("just a string\n"))
         self.assertTrue(violations("- a\n- b\n"))
-        self.assertEqual(violations("---\n---\n"), [])
+        self.assertEqual(violations("---\n---\n" + CLEAN_DEPLOYMENT + "---\n{}\n---\n"), [])
+
+    def test_empty_stream_raises(self):
+        for text in ("", "---\n---\n", "kind: List\nitems: []\n"):
+            with self.assertRaises(ValueError) as cm:
+                lm.check(load(text), NS, None, None)
+            self.assertEqual(str(cm.exception), "empty manifest stream")
+            with self.assertRaises(ValueError):
+                lm.retag(load(text), {"web": "x"})
 
     def test_zero_or_null_quantities_fail(self):
         v = violations(CLEAN_DEPLOYMENT.replace("cpu: 200m", "cpu: 0").replace("memory: 64Mi", "memory: null"))
@@ -428,6 +436,28 @@ class CliTest(unittest.TestCase):
         r = run_cli(["check", "--namespace", NS], "a: [b\n")
         self.assertEqual(r.returncode, 1)
         self.assertTrue(r.stderr.startswith("ERROR "), r.stderr)
+
+    def test_cli_check_empty_stream_fails(self):
+        for stdin in ("", "\n", "---\n---\n"):
+            r = run_cli(["check", "--namespace", NS], stdin)
+            self.assertEqual(r.returncode, 1, repr(stdin))
+            self.assertEqual(r.stderr, "ERROR empty manifest stream\n")
+            self.assertNotIn("OK", r.stdout.splitlines())
+
+    def test_cli_retag_empty_stream_fails(self):
+        for stdin in ("", "---\n---\n"):
+            r = run_cli(["retag", "web=new"], stdin)
+            self.assertEqual(r.returncode, 1, repr(stdin))
+            self.assertEqual(r.stderr, "ERROR empty manifest stream\n")
+            self.assertEqual(r.stdout, "")
+
+    def test_cli_stream_with_empty_documents_still_checks(self):
+        r = run_cli(["check", "--namespace", NS], "---\n---\n" + CLEAN_DEPLOYMENT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.splitlines()[-1], "OK")
+        r = run_cli(["retag", "web=new"], "---\n" + CLEAN_DEPLOYMENT + "---\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("image: web:new", r.stdout)
 
     def test_cli_retag(self):
         r = run_cli(["retag", "web=new"], CLEAN_DEPLOYMENT)

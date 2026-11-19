@@ -16,6 +16,9 @@ wrappers are flattened into their items first.
       Malformed input (unparsable quantities, wrongly typed fields, broken
       YAML) is printed as "ERROR <text>" and also exits 1.
 
+Both commands refuse a stream with no documents ("ERROR empty manifest
+stream", exit 1), so a failed upstream render cannot pass the gate.
+
 The checker fails closed: a kind it does not recognise is a violation, and
 any object carrying a pod spec or pod template is checked as a workload
 whatever its kind.
@@ -97,6 +100,8 @@ MI = 1024 ** 2
 
 MALFORMED = "malformed input: "
 
+EMPTY_STREAM = "empty manifest stream"
+
 Row = Tuple[str, int, int, int, int]
 
 
@@ -133,6 +138,14 @@ def split_image(image: str) -> Tuple[str, Optional[str], Optional[str]]:
     if colon > image.rfind("/"):
         image, tag = image[:colon], image[colon + 1 :]
     return image, tag, digest
+
+
+def _non_empty(docs: List) -> List:
+    """Flatten, then refuse a stream with no documents: an empty render must not pass."""
+    docs = flatten(docs)
+    if all(doc is None or doc == {} for doc in docs):
+        raise ValueError(EMPTY_STREAM)
+    return docs
 
 
 def flatten(docs: List) -> List:
@@ -227,7 +240,7 @@ def has_key(obj, key: str) -> bool:
 
 
 def retag(docs: List[dict], tags: Dict[str, str]) -> List[dict]:
-    docs = flatten(docs)
+    docs = _non_empty(docs)
     matched = set()
     for doc in docs:
         if not isinstance(doc, dict):
@@ -359,7 +372,7 @@ def check(
 ) -> Tuple[List[str], List[Row]]:
     violations = []  # type: List[str]
     rows = []  # type: List[Row]
-    for i, doc in enumerate(flatten(docs), 1):
+    for i, doc in enumerate(_non_empty(docs), 1):
         if doc is None or doc == {}:
             continue
         if not isinstance(doc, dict):
