@@ -5,6 +5,7 @@
 #   K3S_SSH=user@10.0.0.250 scripts/lab-images.sh          # build + import
 #   IMPORT=0 scripts/lab-images.sh                          # build only
 #   ONLY_BED=1 IMPORT=0 scripts/lab-images.sh               # the 11 bed images only (skip atroposd/atropos-init/atropos-agent)
+#   TAG_<service>=<tag> ...                                 # per-service tag (lab-up.sh sets all 11)
 #   PLATFORM=linux/arm64 ...                                # if `uname -m` on the host is aarch64
 #
 # Builder stages run natively: the bed Dockerfiles declare
@@ -38,9 +39,11 @@ SERVICES=(adservice cartservice/src checkoutservice currencyservice emailservice
 images=()
 for svc in "${SERVICES[@]}"; do
   name="${svc%%/*}"
-  echo "==> $name:$TAG ($PLATFORM, builder $NATIVE)"
-  docker buildx build --platform "$PLATFORM" --provenance=false --build-arg BUILDPLATFORM="$NATIVE" --load -t "$name:$TAG" "$BED/src/$svc"
-  images+=("$name:$TAG")
+  tag_var="TAG_$name"          # per-service override (lab-up.sh), else $TAG
+  tag="${!tag_var:-$TAG}"
+  echo "==> $name:$tag ($PLATFORM, builder $NATIVE)"
+  docker buildx build --platform "$PLATFORM" --provenance=false --build-arg BUILDPLATFORM="$NATIVE" --load -t "$name:$tag" "$BED/src/$svc"
+  images+=("$name:$tag")
 done
 
 if [ "$ONLY_BED" != "1" ]; then
