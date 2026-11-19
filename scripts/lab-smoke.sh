@@ -17,6 +17,9 @@
 # not terminal. The tunnel ignores INT, TERM and HUP so those cleanup calls
 # still reach manteion; if the tunnel died anyway, cleanup reconnects once,
 # and if that fails it prints the commands to finish the cleanup by hand.
+# After a PASS, once the rule is confirmed disabled, cleanup also deletes the
+# rule and then the fault spec the run created (a refused delete is a warning,
+# not a failure); the experiment is kept as evidence.
 set -euo pipefail
 
 usage() {
@@ -59,6 +62,12 @@ Environment:
                              plain p50 by at least this (default 25; 0 skips)
   SMOKE_MAX_RESIDUAL_MS      plain-end's p50 may exceed plain's by at most
                              this (default 25)
+  The numeric settings take whole numbers; leading zeros are dropped.
+
+The dataset used is the first demo-products dataset with rows in zeus's list
+order, the same one the zeus bootstrap keeps. After a PASS the run deletes the
+rule and the fault spec it created (a refused delete is only a warning) and
+keeps the experiment.
 
 Output: rule_id=<id> and experiment_id=<id> on stdout as soon as they exist,
 then a per-phase result table. Progress and errors go to stderr.
@@ -98,6 +107,9 @@ MAX_RESIDUAL="${SMOKE_MAX_RESIDUAL_MS:-25}"
 
 for v in READY_TIMEOUT BOOT_TIMEOUT RUN_TIMEOUT POLL_S MIN_DELTA MAX_RESIDUAL; do
   case "${!v}" in '' | *[!0-9]*) echo "lab-smoke: $v must be a whole number" >&2; exit 2 ;; esac
+  # Base 10 drops leading zeros, which jq (--argjson) and bash arithmetic
+  # (octal) would otherwise reject.
+  printf -v "$v" '%d' "$((10#${!v}))"
 done
 case "$TUNNEL_MODE" in
   clusterip | port-forward) ;;
@@ -118,8 +130,10 @@ TUNNEL_STARTED=0  # 1 when this run opened a tunnel
 RECONNECTED=0     # cleanup reconnects at most once
 CLUSTER_IP=""
 RULE_ID=""
+SPEC_ID=""
 EXP_ID=""
 ARMED=0           # 1 once the script has started enabling the rule
+PASSED=0          # 1 once the verdict is pass; cleanup then deletes rule and spec
 INTERRUPTED=0
 INFLIGHT=""       # pid of the curl, ssh or sleep the script is waiting on
 
@@ -188,18 +202,18 @@ expect() {
 # --- tunnel -----------------------------------------------------------------
 SSH_KEEP="-o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
 
-# start_tunnel: background ssh that ignores HUP and TERM (ignored dispositions
-# survive exec; a background job already ignores INT), so a closed terminal or
-# a group-wide TERM leaves it up for the cleanup calls. Only KILL ends it.
+# start_tunnel: background ssh that ignores HUP, TERM and INT (ignored
+# dispositions survive exec), so a closed terminal, Ctrl-C or a group-wide
+# TERM leaves it up for the cleanup calls. Only KILL ends it.
 start_tunnel() {
   if [ "$TUNNEL_MODE" = clusterip ]; then
     # shellcheck disable=SC2086 # SSH_KEEP is a list of options
-    ( trap '' HUP TERM; exec ssh -N $SSH_KEEP -L "127.0.0.1:$TUNNEL_PORT:$CLUSTER_IP:8080" "$LAB_SSH" ) \
+    ( trap '' HUP TERM INT; exec ssh -N $SSH_KEEP -L "127.0.0.1:$TUNNEL_PORT:$CLUSTER_IP:8080" "$LAB_SSH" ) \
       < /dev/null >> "$WORK/tunnel.log" 2>&1 &
   else
     # -tt: the remote kubectl gets SIGHUP when this ssh ends, so it does not linger.
     # shellcheck disable=SC2086
-    ( trap '' HUP TERM; exec ssh -tt $SSH_KEEP -L "127.0.0.1:$TUNNEL_PORT:127.0.0.1:$TUNNEL_PORT" "$LAB_SSH" \
+    ( trap '' HUP TERM INT; exec ssh -tt $SSH_KEEP -L "127.0.0.1:$TUNNEL_PORT:127.0.0.1:$TUNNEL_PORT" "$LAB_SSH" \
       kubectl -n "$NS" port-forward --address 127.0.0.1 svc/manteion "$TUNNEL_PORT:8080" ) \
       < /dev/null >> "$WORK/tunnel.log" 2>&1 &
   fi
@@ -266,13 +280,14 @@ cleanup() {
   trap '' INT TERM HUP
   set +e
   if [ -n "$INFLIGHT" ]; then kill "$INFLIGHT" 2> /dev/null; INFLIGHT=""; fi
-  local disable_failed=0 cancel_failed=0 st=""
+  local disable_failed=0 cancel_failed=0 disabled=0 st=""
   # Rule first: disabling it stops the fault at once, whatever cancel then takes.
   if [ "$ARMED" = 1 ] && [ -n "$RULE_ID" ]; then
     jq -c '.enabled = false' "$WORK/rule.json" > "$WORK/rule-off.json" 2> /dev/null
     api_retry PUT "/api/v1/rules/$RULE_ID" "$WORK/rule-off.json"
     if [ "$CODE" = 200 ] && [ "$(jq -r '.enabled' "$WORK/resp" 2> /dev/null)" = false ]; then
       log "rule $RULE_ID disabled"
+      disabled=1
     else
       disable_failed=1
       log "WARNING: could not disable rule $RULE_ID ($(last_error))"
@@ -294,6 +309,28 @@ cleanup() {
             log "WARNING: could not cancel experiment $EXP_ID ($(last_error))" ;;
         esac ;;
     esac
+  fi
+  # After a PASS, with the rule confirmed disabled: delete the rule, then the
+  # fault spec it pointed at. A refusal is a warning; the run still passes.
+  if [ "$rc" -eq 0 ] && [ "$PASSED" = 1 ] && [ "$disabled" = 1 ]; then
+    local rule_gone=0
+    api_retry DELETE "/api/v1/rules/$RULE_ID"
+    case "$CODE" in
+      204 | 404) rule_gone=1; log "rule $RULE_ID deleted" ;;
+      *) log "warning: manteion refused to delete rule $RULE_ID ($(last_error)); it stays, disabled" ;;
+    esac
+    if [ -n "$SPEC_ID" ]; then
+      if [ "$rule_gone" = 1 ]; then
+        api_retry DELETE "/api/v1/faults/specs/$SPEC_ID"
+        case "$CODE" in
+          204 | 404) log "fault spec $SPEC_ID deleted" ;;
+          *) log "warning: manteion refused to delete fault spec $SPEC_ID ($(last_error)); it stays" ;;
+        esac
+      else
+        log "warning: fault spec $SPEC_ID stays: rule $RULE_ID still refers to it"
+      fi
+    fi
+    log "experiment $EXP_ID kept"
   fi
   if [ "$disable_failed" = 1 ] || [ "$cancel_failed" = 1 ]; then
     [ "$rc" -ne 0 ] || rc=1
@@ -393,7 +430,7 @@ while :; do
     api GET /api/v1/zeus/datasets "" 10
     if [ "$CODE" = 200 ]; then
       DATASET_ID="$(jq -r --arg n "$DATASET_NAME" \
-        '[.datasets[]? | select(.name == $n and (.size_bytes // 0) > 0)] | sort_by(.created_at) | last | .id // empty' \
+        '[.datasets[]? | select(.name == $n and (.size_bytes // 0) > 0)] | first | .id // empty' \
         "$WORK/resp" 2> /dev/null || true)"
     fi
   fi
@@ -543,6 +580,7 @@ if [ -n "$OUT" ]; then
 fi
 
 if [ "$(jq -r '.verdict' "$WORK/verdict.json")" = pass ]; then
+  PASSED=1
   log "PASS: experiment $EXP_ID completed; all three phases completed with requests; the fault took effect and went away"
   exit 0
 fi

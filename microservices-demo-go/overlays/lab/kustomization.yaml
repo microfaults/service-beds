@@ -1,3 +1,7 @@
+# HISTORY: the retired-VM setup (namespace default, a NodePort, a ClusterRole,
+# hostPath volumes, a privileged DaemonSet). Do not apply it to the lab box;
+# the lab is deployed only with scripts/lab-up.sh (namespace faults-lab).
+#
 # Lab deployment on the k3s host: the base plus
 #   - image tags :lab (imported by scripts/lab-images.sh; a tag other than
 #     latest makes the pull policy IfNotPresent),

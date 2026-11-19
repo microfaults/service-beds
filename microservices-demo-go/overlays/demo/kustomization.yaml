@@ -8,17 +8,26 @@
 # process. Every Deployment uses the Recreate strategy so a rollout never
 # needs quota for two pods at once.
 #
+# Each of the eleven services waits in init container wait-manteion until
+# manteion answers /readyz, so on a cold start atropos's init does not give up
+# and crash-loop the service. The init container's limits (50m, 32Mi) are
+# below every service container's, so the quota total is unchanged.
+#
 # `kubectl delete -k` on this overlay removes only the bed: the namespace
 # (owned by ../demo-namespace) and manteion stay in place.
 #
-# From the repo root (the base's generator still needs lab.env; copy it from
-# lab.env.example when absent):
-#   kubectl apply -k microservices-demo-go/overlays/demo
+# Deploy only through scripts/lab-up.sh. A direct `kubectl apply -k` deploys
+# untagged images, which cannot be pulled (there is no registry), after
+# Recreate has already stopped the running pods. To look at the output
+# offline: scripts/lab-up.sh render.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 namespace: faults-lab
 resources:
   - ../../kubernetes-manifests
+images:
+  - name: redis
+    newTag: 7.4-alpine
 patches:
   - path: delete-unused.yaml
   - path: otel-collector.yaml
@@ -28,3 +37,14 @@ patches:
       kind: Deployment
     patch: |-
       [{"op":"add","path":"/spec/strategy","value":{"type":"Recreate"}}]
+  - target:
+      kind: Deployment
+      name: ^(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|shoppingassistantservice)$
+    patch: |-
+      [{"op":"add","path":"/spec/template/spec/initContainers","value":[
+        {"name":"wait-manteion",
+         "image":"postgres:17-alpine",
+         "imagePullPolicy":"IfNotPresent",
+         "command":["sh","-c","until wget -q -T 2 -O /dev/null http://manteion:8080/readyz; do sleep 2; done"],
+         "resources":{"requests":{"cpu":"10m","memory":"16Mi"},"limits":{"cpu":"50m","memory":"32Mi"}}}
+      ]}]

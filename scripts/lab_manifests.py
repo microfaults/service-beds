@@ -278,9 +278,14 @@ def _check_doc(doc: dict, namespace: str, violations: List[str]) -> Optional[Row
 
     # 3: exposure outside the cluster
     if kind == "Service":
-        stype = _mapping(doc.get("spec"), "spec").get("type")
+        sspec = _mapping(doc.get("spec"), "spec")
+        stype = sspec.get("type")
         if stype in ("NodePort", "LoadBalancer"):
             violations.append("%s: Service type %s" % (name, stype))
+        if sspec.get("externalIPs"):
+            violations.append("%s: Service externalIPs %s" % (name, sspec.get("externalIPs")))
+        if "loadBalancerIP" in sspec:
+            violations.append("%s: Service loadBalancerIP %s" % (name, sspec.get("loadBalancerIP")))
     if has_key(doc, "nodePort"):
         violations.append("%s: nodePort field" % name)
 

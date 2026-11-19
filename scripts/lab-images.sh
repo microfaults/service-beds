@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Cross-build the bed images and the atropos daemon images for the k3s host
-# and import them into k3s's containerd (no registry in the lab).
+# Cross-build the bed images and the atropos daemon images for the k3s host.
+# scripts/lab-up.sh calls it to build the bed images for namespace faults-lab;
+# that is the current deploy path, and it loads images without sudo.
 #
-#   K3S_SSH=user@10.0.0.250 scripts/lab-images.sh          # build + import
-#   IMPORT=0 scripts/lab-images.sh                          # build only
-#   ONLY_BED=1 IMPORT=0 scripts/lab-images.sh               # the 11 bed images only (skip atroposd/atropos-init/atropos-agent)
+#   scripts/lab-images.sh                                   # build only (default)
+#   ONLY_BED=1 scripts/lab-images.sh                        # the 11 bed images only (skip atroposd/atropos-init/atropos-agent)
+#   IMPORT=1 K3S_SSH=<user>@<host> scripts/lab-images.sh    # LEGACY (retired VMs): build, then import with sudo on the target
 #   TAG_<service>=<tag> ...                                 # per-service tag (lab-up.sh sets all 11)
 #   PLATFORM=linux/arm64 ...                                # if `uname -m` on the host is aarch64
 #
@@ -24,12 +25,13 @@ BED="$REPO/microservices-demo-go"
 ATROPOS_GO="${ATROPOS_GO:-$REPO/../atropos-go}"
 TAG="${TAG:-lab}"
 PLATFORM="${PLATFORM:-linux/amd64}"
-IMPORT="${IMPORT:-1}"
+IMPORT="${IMPORT:-0}"
 ONLY_BED="${ONLY_BED:-0}"
 NATIVE="linux/$(uname -m | sed 's/x86_64/amd64/; s/aarch64/arm64/')"
 # Fail before the 10+ minute build, not after it.
 if [ "$IMPORT" = "1" ]; then
-  : "${K3S_SSH:?set K3S_SSH=user@10.0.0.250 (or IMPORT=0 to build only)}"
+  : "${K3S_SSH:?set K3S_SSH=<user>@<host> for IMPORT=1, or leave IMPORT unset to build only}"
+  echo "lab-images: warning: IMPORT=1 is the legacy import path from the retired VMs and runs sudo on $K3S_SSH; deploy to the lab box with scripts/lab-up.sh (no sudo)" >&2
 fi
 
 # Same list as microservices-demo-go/run_vendor.sh.
@@ -57,7 +59,7 @@ fi
 
 echo "==> built: ${images[*]}"
 if [ "$IMPORT" = "1" ]; then
-  : "${K3S_SSH:?set K3S_SSH=user@10.0.0.250 (or IMPORT=0 to build only)}"
+  echo "lab-images: warning: legacy import, running sudo k3s ctr on $K3S_SSH" >&2
   echo "==> importing into k3s containerd on $K3S_SSH"
   docker save "${images[@]}" | ssh "$K3S_SSH" 'sudo k3s ctr images import -'
   ssh "$K3S_SSH" 'sudo k3s ctr images ls -q' | grep -E ":$TAG$" | sort

@@ -37,9 +37,12 @@
 #   BOOTSTRAP_TIMEOUT, BOOTSTRAP_POLL  seconds for the bootstrap wait (600, 10)
 #
 # Tags name the content, not just a commit:
-#   bed       <sb7>-v<vendor8>[-dirty-<diff8>]: this repo's commit, a hash of
-#             the service's gitignored vendor/ tree, and for a dirty source
-#             directory a hash of `git diff HEAD` plus untracked files there
+#   bed       <src7>-v<vendor8>[-dirty-<diff8>]: the last commit (at or before
+#             the captured service-beds commit) that touched the service's
+#             source directory, so a commit elsewhere in the repo re-tags
+#             nothing; a hash of the service's gitignored vendor/ tree; and for
+#             a dirty source directory a hash of `git diff HEAD` plus untracked
+#             files there
 #   manteion  <mg7>-a<ag7>: manteion-go and atropos-go commits
 #   zeus      <zg7>
 # The commits are captured once at start; every archive, label and tag uses them.
@@ -159,7 +162,7 @@ BED_TAGS=() # parallel to BED_NAMES
 
 # compute_tags STRICT: STRICT=1 refuses dirty bed source without ALLOW_DIRTY.
 compute_tags() {
-  local strict=$1 i rel st vend tag dirty_list=""
+  local strict=$1 i rel st vend src tag dirty_list=""
   [ -n "$ATROPOS_GO" ] || die "ATROPOS_GO is not set: point it at the atropos-go tree manteion must build against (the sibling default is an old pin, so there is none)"
   git_tree "$REPO" service-beds REPO
   git_tree "$MANTEION_GO" manteion-go MANTEION_GO
@@ -176,7 +179,10 @@ compute_tags() {
     [ -f "$REPO/$rel/vendor/modules.txt" ] \
       || die "$rel/vendor is missing; run: (cd microservices-demo-go && python3 manage_replace.py sync)"
     vend="$(tree_hash "$REPO/$rel/vendor")"
-    tag="${SB_SHA:0:7}-v$vend"
+    # Full hash cut to 7, so the tag does not grow when abbreviations would.
+    src="$(git -C "$REPO" log -1 --format=%H "$SB_SHA" -- "$rel")"
+    [ -n "$src" ] || die "no commit at ${SB_SHA:0:7} touches $rel"
+    tag="${src:0:7}-v$vend"
     st="$(git -C "$REPO" status --porcelain --untracked-files=all -- "$rel")"
     if [ -n "$st" ]; then
       dirty_list="$dirty_list$st"$'\n'
@@ -307,6 +313,9 @@ manifests_clean() { # manifests_clean TREE LABEL
 }
 
 # check FILE: the manifest gate; its report goes to stderr.
+# CPU budget 3900m = quota 4000m minus the 100m image-loader, which must fit
+# beside the running stack; build 3's cloudflared needs 150m of what is left
+# (the stack renders at cpu_lim=3600m).
 check() {
   "$PY" "$MANIFESTS" check --namespace "$NS" --budget-cpu 3900m --budget-memory 7680Mi < "$1" >&2 \
     || die "manifest check failed for $1 (see above); nothing applied"

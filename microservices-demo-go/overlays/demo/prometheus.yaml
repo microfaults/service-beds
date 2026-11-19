@@ -38,7 +38,7 @@ spec:
               cpu: 100m
               memory: 512Mi
             limits:
-              cpu: 300m
+              cpu: 200m
               memory: 1Gi
           volumeMounts:
             - mountPath: /etc/prometheus/sd

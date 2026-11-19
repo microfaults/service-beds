@@ -85,6 +85,38 @@ spec:
   ports: [{port: 80}]
 """, "Service/frontend-external")
 
+    def test_external_ips_service_fails(self):
+        self.assertViolation("""
+apiVersion: v1
+kind: Service
+metadata: {name: manteion, namespace: faults-lab}
+spec:
+  type: ClusterIP
+  externalIPs: [10.0.0.250]
+  ports: [{port: 8080}]
+""", "Service/manteion: Service externalIPs")
+
+    def test_empty_external_ips_passes(self):
+        self.assertEqual(violations("""
+apiVersion: v1
+kind: Service
+metadata: {name: manteion, namespace: faults-lab}
+spec:
+  externalIPs: []
+  ports: [{port: 8080}]
+"""), [])
+
+    def test_load_balancer_ip_fails(self):
+        self.assertViolation("""
+apiVersion: v1
+kind: Service
+metadata: {name: manteion, namespace: faults-lab}
+spec:
+  type: ClusterIP
+  loadBalancerIP: 10.0.0.250
+  ports: [{port: 8080}]
+""", "Service/manteion: Service loadBalancerIP")
+
     def test_hostpath_volume_fails(self):
         self.assertViolation("""
 apiVersion: apps/v1

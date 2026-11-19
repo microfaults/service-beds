@@ -1,5 +1,10 @@
 # Observability stack: k3s agent → Mac gateway
 
+> **History: the retired-VM setup.** This README describes the observability stack and deploy
+> runbook from the retired UCSC VMs (namespace `default`, a NodePort, a ClusterRole, hostPath
+> volumes and a privileged DaemonSet). Do not apply it to the lab box. The lab is deployed only
+> with `scripts/lab-up.sh` into namespace `faults-lab`; see `AGENTS.md`.
+
 Topology (2026-10-30): the k3s host (`$K3S_HOST`; the example value is 10.0.0.250) runs manteion,
 the Go bed, Prometheus (NodePort 30090), a collector **agent** DaemonSet
 (`otel-collector`, Service ports 4317/4318/8888), the atroposd sidecar on

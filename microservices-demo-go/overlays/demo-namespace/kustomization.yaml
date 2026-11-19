@@ -2,8 +2,10 @@
 # its own, before manteion and the demo overlay of the bed, so that
 # `kubectl delete -k` on either of those leaves the namespace in place.
 #
-# From the repo root:
-#   kubectl apply -k microservices-demo-go/overlays/demo-namespace
+# Deploy only through scripts/lab-up.sh, which applies this first. Do not
+# apply the stack with `kubectl apply -k`: a direct apply deploys untagged
+# images, which cannot be pulled (there is no registry), after Recreate has
+# already stopped the running pods.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
