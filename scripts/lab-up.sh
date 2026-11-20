@@ -16,11 +16,14 @@
 #           digest) through the transient image-loader pod
 #           (scripts/lab-image-loader.yaml) into k3s's containerd; no sudo
 #   apply   namespace; refuse unless every built image is on the box; Postgres
-#           Secret (scripts/lab-pg-secret.sh); the stack; restart workloads
+#           Secret (scripts/lab-pg-secret.sh); demo edge Secret
+#           manteion-demo-edge, created once and never printed
+#           (scripts/lab-demo-secret.sh); the stack; restart workloads
 #           whose image was re-sent under an unchanged tag; wait for every
 #           rollout, then for the zeus bootstrap (dataset demo-products in zeus,
 #           workflow demo-browse in manteion)
-#   status  pods, services, PVCs, quota usage and the two bootstrap facts
+#   status  pods, services, PVCs, quota usage, whether the demo edge Secret
+#           exists (by name) and the two bootstrap facts
 #   all     build load apply
 #
 # Environment:
@@ -557,6 +560,13 @@ stage_apply() {
     echo "lab-up: lab-pg-secret.sh failed with exit $rc on the box; nothing else applied" >&2
     exit "$rc"
   }
+  # Before the stack: manteion reads it at start-up.
+  log "demo edge Secret"
+  remote_in sh -s < "$REPO/scripts/lab-demo-secret.sh" || {
+    rc=$?
+    echo "lab-up: lab-demo-secret.sh failed with exit $rc on the box; the stack was not applied" >&2
+    exit "$rc"
+  }
   remote kubectl -n "$NS" get deployment,statefulset -o json > "$WORK/before.json"
   log "applying the stack"
   remote_in kubectl apply -f - < "$WORK/stack.yaml"
@@ -583,9 +593,14 @@ stage_apply() {
 # ---- status -----------------------------------------------------------------
 
 stage_status() {
+  local edge
   reach
   remote kubectl -n "$NS" get pods,svc,pvc -o wide
   remote kubectl -n "$NS" describe resourcequota faults-lab-quota
+  # By name only: never the Secret's content.
+  edge="$(remote kubectl -n "$NS" get secret manteion-demo-edge --ignore-not-found -o name)" \
+    || edge="unknown (kubectl failed, see above)"
+  echo "demo edge Secret: ${edge:-absent (apply creates it)}"
   echo "bootstrap:"
   bootstrap_facts || echo "(the bootstrap facts above do not both hold; the lab is not ready)"
 }
