@@ -18,7 +18,9 @@
 # demo port, as the public edge sends it, and on nothing else. It goes only to
 # a port this script's own ssh holds: the script refuses to start when anything
 # already listens on 18090 or 18080, and attaches the secret only after lsof
-# has shown its ssh listening on both and while that ssh lives. Every exit path
+# has shown its ssh listening on both, checking just before each such request
+# that the ssh still runs. curl runs with -q and --noproxy '*', so neither a
+# curl config file nor a proxy variable can log or divert it. Every exit path
 # stops the event stream, closes the tunnel and removes the work directory.
 # Unlike lab-smoke.sh the tunnel does not outlive a signal: no cleanup step
 # needs to reach manteion.
@@ -86,10 +88,15 @@ need no Secret read. Requests to the operator port never carry the secret.
 
 Every mode refuses to start while anything listens on 127.0.0.1:18090 or
 127.0.0.1:18080 (a tunnel left by lab-smoke.sh holds 18080), and sends no
-request until lsof shows its own ssh holding both ports. Without lsof that
-ownership cannot be proven: the script says so in one warning line and
-relies on the ports being free before ssh started and on ssh being alive
-around every request.
+request until lsof shows its own ssh holding both ports. Each request that
+carries the edge secret checks just before it is sent that this ssh process
+is still running; the first request is also checked after its answer.
+Without lsof that ownership cannot be proven: the script says so in one
+warning line, and sends nothing until both ports accept a connection (they
+were free before ssh started, so normally it is ssh that now holds them).
+Every curl runs with -q (no ~/.curlrc or other curl config) and
+--noproxy '*' (no proxy from http_proxy, ALL_PROXY or the like), so each
+request goes straight to the local tunnel port.
 
 Options:
   --out FILE   also write JSON to FILE. full: a summary written on pass and
@@ -331,6 +338,20 @@ run_bg() {
 }
 nap() { run_bg /dev/null /dev/null sleep "$1" || true; }
 
+# Both curl call sites (api and start_stream) start with  curl -q --noproxy '*'
+#   -q must be the very first argument: it stops curl from reading a config
+#     file (.curlrc, found through CURL_HOME, XDG_CONFIG_HOME or HOME), so a
+#     user's "verbose", "trace", "proxy" or "header" setting cannot copy the
+#     edge secret into curl.err (which messages quote) or send it elsewhere.
+#   --noproxy '*' sends every request straight to 127.0.0.1, whatever
+#     http_proxy, https_proxy, ALL_PROXY/all_proxy, NO_PROXY or any other
+#     *_PROXY variable says (curl ignores HTTP_PROXY in upper case anyway).
+# The requests are plain http to 127.0.0.1, so curl's TLS variables
+# (CURL_CA_BUNDLE, SSL_CERT_FILE, SSL_CERT_DIR, SSLKEYLOGFILE,
+# CURL_SSL_BACKEND) and HTTP/3's QLOGDIR have nothing to act on; COLUMNS,
+# SHELL, APPDATA and USERPROFILE do not touch a request. The caller's
+# environment itself is left alone; ssh still sees all of it.
+#
 # api METHOD URL MAX_TIME [CURL_ARGS...]: one request. Sets CODE (000 when
 # curl itself failed) and leaves the body in $WORK/resp and the response
 # headers in $WORK/hdrs. Never fails, so the caller decides what a status means.
@@ -342,7 +363,7 @@ api() {
   : > "$WORK/hdrs"
   : > "$WORK/code"
   : > "$WORK/curl.err"
-  run_bg "$WORK/code" "$WORK/curl.err" curl -sS -o "$WORK/resp" -D "$WORK/hdrs" -w '%{http_code}' \
+  run_bg "$WORK/code" "$WORK/curl.err" curl -q --noproxy '*' -sS -o "$WORK/resp" -D "$WORK/hdrs" -w '%{http_code}' \
     --connect-timeout 5 --max-time "$max" -X "$method" -H 'Accept: application/json' "$@" "$url" || true
   CODE="$(cat "$WORK/code" 2> /dev/null || true)"
   case "$CODE" in [1-5][0-9][0-9]) ;; *) CODE=000 ;; esac
@@ -429,7 +450,7 @@ listener_desc() {
 check_ports_free() {
   local port desc pid
   command -v lsof > /dev/null 2>&1 ||
-    log "warning: lsof is not installed, so this machine cannot prove that 127.0.0.1:$DEMO_PORT and :$OPS_PORT belong to this script's ssh; relying on the ports being free before ssh starts and on ssh being alive around every request"
+    log "warning: lsof is not installed, so this machine cannot prove that 127.0.0.1:$DEMO_PORT and :$OPS_PORT belong to this script's ssh; relying on the ports being free before ssh starts, on waiting until they accept a connection, and on ssh still running before each request that carries the edge secret"
   for port in "$DEMO_PORT" "$OPS_PORT"; do
     port_busy "$port" || continue
     desc="$(listener_desc "$port")"
@@ -467,10 +488,15 @@ tunnel_check() {
   die "the ssh tunnel exited${said:+: $said}"
 }
 # tunnel_holds PORT: lsof shows this script's ssh listening on PORT. Without
-# lsof this cannot be told; the port check before ssh started and the
-# liveness checks around every request then have to do.
+# lsof that cannot be told: the port then counts as held once it accepts a
+# connection (the no-bytes /dev/tcp probe of port_busy), so nothing is sent
+# before ssh has bound it; the port check before ssh started and the liveness
+# check before each secret-bearing request do the rest.
 tunnel_holds() {
-  command -v lsof > /dev/null 2>&1 || return 0
+  if ! command -v lsof > /dev/null 2>&1; then
+    port_busy "$1"
+    return
+  fi
   case " $(listeners "$1") " in *" $TUNNEL_PID "*) return 0 ;; esac
   return 1
 }
@@ -740,7 +766,8 @@ start_stream() {
   else
     set --
   fi
-  curl -sS -N --connect-timeout 5 --max-time "$SMOKE_STREAM_MAX_S" -H 'Accept: text/event-stream' "$@" \
+  # -q first and --noproxy '*': see the note above api.
+  curl -q --noproxy '*' -sS -N --connect-timeout 5 --max-time "$SMOKE_STREAM_MAX_S" -H 'Accept: text/event-stream' "$@" \
     -o "$WORK/events.raw" -w '%{http_code} %{content_type}' "$DEMO/api/v1/demo/runs/$id/events" \
     < /dev/null > "$WORK/stream.code" 2> "$WORK/stream.err" &
   STREAM_PID=$!
