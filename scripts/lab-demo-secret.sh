@@ -19,7 +19,10 @@
 #
 # The value never reaches stdout, stderr, a command line, a file or the
 # environment: it goes from a shell variable (unexported) through the printf
-# builtin into kubectl's stdin. Tracing is switched off first.
+# builtin into kubectl's stdin. Tracing is switched off first. kubectl's own
+# message on a failed create is never printed (it could quote the value, in
+# part or transformed): it only decides AlreadyExists, and the script says
+# instead which Secret, which namespace and kubectl's exit status.
 #
 # The body is one function called on the last line, so the whole script is
 # read before anything runs (it arrives on stdin), and kubectl reads are given
@@ -27,7 +30,8 @@
 set -eu
 set +x +a
 
-say() { echo "lab-demo-secret: $*" >&2; }
+# printf, not echo: dash's echo interprets backslashes.
+say() { printf '%s\n' "lab-demo-secret: $*" >&2; }
 
 # exists: true when the Secret exists, false when it does not; exits 1 when
 # kubectl cannot tell (--ignore-not-found: empty output means absent).
@@ -83,29 +87,32 @@ main() {
   fi
 
   # --from-env-file stores what follows "KEY=" up to the line end, without
-  # the newline. stdout ("secret/... created") is dropped; stderr is kept.
-  if err=$(printf '%s=%s\n' "$key" "$edge_value" \
-      | kubectl -n "$ns" create secret generic "$secret" --from-env-file=/dev/stdin 2>&1 > /dev/null); then
-    unset edge_value
+  # the newline. stdout ("secret/... created") is dropped; stderr is kept in
+  # err, only to tell AlreadyExists apart, and never printed.
+  err=$(printf '%s=%s\n' "$key" "$edge_value" \
+      | kubectl -n "$ns" create secret generic "$secret" --from-env-file=/dev/stdin 2>&1 > /dev/null) \
+    && rc=0 || rc=$?
+  unset edge_value
+  if [ "$rc" -eq 0 ]; then
     say "created Secret $secret (key $key)"
     return 0
   fi
-  case $err in
-    *"$edge_value"*) err="(kubectl's message withheld: it contained the value)" ;;
-  esac
-  unset edge_value
 
   case $err in
-    *AlreadyExists* | *"already exists"*)
-      if exists; then
-        say "Secret $secret was created by another run meanwhile"
-        keep_existing
-        return 0
-      fi
-      say "kubectl said Secret $secret already exists, but it cannot be found; nothing changed: $err"
-      exit 1 ;;
+    *AlreadyExists* | *"already exists"*) already=yes ;;
+    *) already=no ;;
   esac
-  say "could not create Secret $secret in namespace $ns: $err"
+  err=
+  if [ "$already" = yes ]; then
+    if exists; then
+      say "Secret $secret was created by another run meanwhile"
+      keep_existing
+      return 0
+    fi
+    say "kubectl said Secret $secret already exists in namespace $ns (exit status $rc), but it cannot be found; nothing changed"
+    exit 1
+  fi
+  say "could not create Secret $secret in namespace $ns: kubectl exited with status $rc (its message is not shown: it could quote the value)"
   exit 1
 }
 
