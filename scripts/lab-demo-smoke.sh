@@ -14,9 +14,12 @@
 # runs or listens on the box. The edge secret (enqueue and full only) is read
 # over ssh straight into a mode-600 header file in a private work directory
 # and handed to curl as -H @file: it is never printed, never in a variable and
-# never on a command line. Every exit path stops the event stream, closes the
-# tunnel and removes the work directory. Unlike lab-smoke.sh the tunnel does
-# not outlive a signal: no cleanup step needs to reach manteion.
+# never on a command line. It goes only to a port this script's own ssh holds:
+# the script refuses to start when anything already listens on 18090 or 18080,
+# and sends nothing until lsof shows its ssh listening on both. Every exit path
+# stops the event stream, closes the tunnel and removes the work directory.
+# Unlike lab-smoke.sh the tunnel does not outlive a signal: no cleanup step
+# needs to reach manteion.
 set -euo pipefail
 
 usage() {
@@ -32,22 +35,31 @@ Modes:
   full (default)  in order, stopping at the first failure:
                     1. GET /api/v1/demo/health is 200
                     2. GET /api/v1/rules on the demo port is 404
+                       {"error":"not_found"}
                     3. the operator API's GET /readyz is 200
-                    4. POST /api/v1/demo/runs as client smoke-a is 201
+                    4. POST /api/v1/demo/runs as client smoke-a is 201 with
+                       status queued at position 0 (the queue was empty)
                     5. the same POST as smoke-a again is 429
                        (client_has_run or rate_limited)
-                    6. POST as smoke-b and as smoke-c is 201, as smoke-d
-                       429 queue_full (SMOKE_FILL_QUEUE=0 skips step 6)
+                    6. POST as smoke-b and as smoke-c is 201 (status queued,
+                       a whole-number position), as smoke-d 429 queue_full
+                       (SMOKE_FILL_QUEUE=0 skips step 6)
+                    Every 429 must carry Retry-After: <positive whole number>.
                     7. smoke-a's event stream reaches its end event
                   then, all checked and reported together:
-                    8. the run is completed, has 3 phases each with
-                       result.requests > 0, took at most SMOKE_MAX_RUN_S from
-                       started_at to ended_at, and the stream carried at
-                       least 20 sample events with a non-null rps
+                    8. the run is the preset and completed: status completed,
+                       reason and position null; phases plain,
+                       catalog-latency-50ms, plain-end in that order, each
+                       completed with duration_s 40 and result.requests > 0,
+                       a fault on the middle one only; ended_at later than
+                       started_at by at most SMOKE_MAX_RUN_S; and the stream
+                       carried at least 20 sample events with a non-null rps
                     9. GET /api/v1/demo/runs/{id} is 200 with the same status
-                   10. GET /api/v1/demo/state's queue empties
+                   10. GET /api/v1/demo/state shows an empty queue and no
+                       running run on two polls in a row
                    11. GET /api/v1/demo/runs/recent lists the run
-                   12. no rule named demo-run-* is enabled (operator API)
+                   12. the operator API's GET /api/v1/rules is a JSON array
+                       of rules and none named demo-run-* is enabled
                   The stream is opened as soon as step 4 returns, so no
                   event is missed. With the queue filled, full waits for
                   three runs back to back (about 7 minutes on the lab). A
@@ -57,6 +69,10 @@ Modes:
   show RUN_ID     prints the Run JSON of RUN_ID as manteion returns it
   rules           prints enabled_demo_rules=<n>: the rules in the operator
                   API's GET /api/v1/rules named demo-run-* with enabled true
+
+Every mode refuses to start while anything listens on 127.0.0.1:18090 or
+127.0.0.1:18080 (a tunnel left by lab-smoke.sh holds 18080), and sends no
+request until its own ssh holds both ports.
 
 Options:
   --out FILE   also write JSON to FILE. full: a summary written on pass and
@@ -78,13 +94,16 @@ Environment:
                  port-forward svc/manteion 18090:8090 18080:8080 (for a box
                  that does not route to cluster IPs). kubectl then listens on
                  the box's loopback while the tunnel is open and ends with it.
+               Every ssh call adds -o ControlMaster=no -o ControlPath=none,
+               so a multiplexing ssh config cannot keep a master (and the
+               forwards) alive after the script exits.
   SMOKE_FILL_QUEUE         1 (default) or 0: 0 skips step 6 of full
   SMOKE_CLIENT             X-Demo-Client of enqueue (default smoke-enqueue;
                            letters, digits, '.', '_' and '-', at most 200)
   SMOKE_MAX_RUN_S          step 8's bound on started_at..ended_at (default 210)
   SMOKE_STREAM_MAX_S       curl --max-time of the event stream (default 330,
                            a little above manteion's 5 min run cap)
-  SMOKE_QUEUE_TIMEOUT_S    step 10's wait for an empty queue (default 900)
+  SMOKE_QUEUE_TIMEOUT_S    step 10's wait for the drain (default 900)
   SMOKE_CONNECT_TIMEOUT_S  wait for the tunnel to answer (default 30)
   SMOKE_POLL_S             step 10's poll interval (default 5)
   The numeric settings take whole numbers of at least 1.
@@ -196,8 +215,8 @@ POSTING=""        # client of a POST without an answer yet
 UNSURE=""         # clients whose POST got no HTTP answer: a run may exist
 ENQUEUED=""       # "client=run_id ..." for every 201 this run received
 RULES_N=""
-
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/lab-demo-smoke.XXXXXX")"
+# WORK is created at the bottom of the file, after the traps below are set
+# and every function cleanup may call exists.
 
 # --- cleanup ----------------------------------------------------------------
 # end_process PID: TERM, up to 2 s to exit, then KILL; reaps it.
@@ -230,12 +249,15 @@ cleanup() {
     POSTING=""
   fi
   if [ "$rc" -ne 0 ] && [ -n "$ENQUEUED" ]; then
-    log "runs this script queued (one still queued or running ends by itself; the demo API has no cancel route):"
+    log "runs this script queued; any still queued or running ends by itself within a few minutes (the demo API has no cancel route):"
     local r
     for r in $ENQUEUED; do log "  client ${r%%=*}: run ${r#*=}"; done
   fi
   if [ -n "$UNSURE" ]; then
     log "a POST as client(s) $UNSURE got no answer: it may have queued a run whose id this script never saw (see GET /api/v1/demo/state)"
+  fi
+  if [ "$rc" -ne 0 ] && { [ -n "$ENQUEUED" ] || [ -n "$UNSURE" ]; }; then
+    log "once they have ended, run 'scripts/lab-demo-smoke.sh rules' to confirm no demo-run-* rule is enabled; each client can queue again five minutes after its last enqueue"
   fi
   if [ "$MODE" = full ] && [ -n "$OUT" ]; then
     write_summary "$rc" || log "warning: could not write the summary to $OUT"
@@ -323,18 +345,88 @@ answer() {
 }
 
 # --- tunnel -----------------------------------------------------------------
-SSH_ONCE="-o BatchMode=yes -o ConnectTimeout=10"
-SSH_KEEP="-o BatchMode=yes -o ExitOnForwardFailure=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+# No connection sharing: a ControlMaster from the user's ssh config would
+# otherwise hold the forwards after this script's ssh has gone. Every call puts
+# -- before "$LAB_SSH", so a value starting with - is never read as an option.
+SSH_ONCE="-o BatchMode=yes -o ConnectTimeout=10 -o ControlMaster=no -o ControlPath=none"
+SSH_KEEP="$SSH_ONCE -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
+
+# port_busy PORT: whether anything accepts a TCP connection on 127.0.0.1:PORT.
+# The probe connects and closes without sending a byte. One that has not
+# finished after 2 s counts as busy: the script never guesses "free".
+port_busy() {
+  (exec 3<> "/dev/tcp/127.0.0.1/$1") > /dev/null 2>&1 &
+  INFLIGHT=$!
+  local i=0 rc=0
+  while kill -0 "$INFLIGHT" 2> /dev/null && [ "$i" -lt 20 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  if kill -0 "$INFLIGHT" 2> /dev/null; then
+    kill -KILL "$INFLIGHT" 2> /dev/null || true
+    wait "$INFLIGHT" 2> /dev/null || true
+    INFLIGHT=""
+    return 0
+  fi
+  wait "$INFLIGHT" 2> /dev/null || rc=$?
+  INFLIGHT=""
+  [ "$rc" -eq 0 ]
+}
+# listeners PORT: the pids listening on PORT (lsof), space-separated, or "".
+listeners() {
+  command -v lsof > /dev/null 2>&1 || return 0
+  # shellcheck disable=SC2046 # word splitting joins the lines
+  echo $(lsof -nP -t -iTCP:"$1" -sTCP:LISTEN 2> /dev/null || true)
+}
+# listener_desc PORT: who holds PORT, for messages. Names a tunnel this script
+# or lab-smoke.sh would open from its -L argument, but never prints a command
+# line (it holds the ssh destination).
+listener_desc() {
+  local pid comm args
+  pid="$(listeners "$1")"
+  pid="${pid%% *}"
+  if [ -z "$pid" ]; then
+    printf 'another process'
+    return 0
+  fi
+  comm="$(ps -o comm= -p "$pid" 2> /dev/null || true)"
+  comm="${comm##*/}"
+  args="$(ps -o args= -p "$pid" 2> /dev/null || true)"
+  case "$args" in
+    *"-L 127.0.0.1:$DEMO_PORT:"*) printf '%s (pid %s), a tunnel left by an earlier run of this script' "${comm:-?}" "$pid" ;;
+    *"-L 127.0.0.1:$OPS_PORT:"*) printf '%s (pid %s), a tunnel left by scripts/lab-smoke.sh' "${comm:-?}" "$pid" ;;
+    *) printf '%s (pid %s)' "${comm:-?}" "$pid" ;;
+  esac
+}
+# check_ports_free: the tunnel's local ports must be free before ssh starts;
+# whatever already listens there would receive the requests and the secret.
+check_ports_free() {
+  local port desc pid
+  for port in "$DEMO_PORT" "$OPS_PORT"; do
+    port_busy "$port" || continue
+    desc="$(listener_desc "$port")"
+    pid="$(listeners "$port")"
+    pid="${pid%% *}"
+    case "$desc" in
+      *lab-smoke.sh*)
+        die "127.0.0.1:$port is already in use by $desc; stop it (kill $pid) once no lab-smoke.sh run needs it, then retry. Nothing was sent." ;;
+      *"this script"*)
+        die "127.0.0.1:$port is already in use by $desc; stop it (kill $pid), then retry. Nothing was sent." ;;
+      *)
+        die "127.0.0.1:$port is already in use by $desc; this script will not send requests or the edge secret to a port its own tunnel does not hold. Free the port and retry. Nothing was sent." ;;
+    esac
+  done
+}
 
 start_tunnel() {
   if [ "$SMOKE_TUNNEL" = clusterip ]; then
     # shellcheck disable=SC2086 # SSH_KEEP is a list of options
-    ssh -N $SSH_KEEP -L "127.0.0.1:$DEMO_PORT:$CLUSTER_IP:8090" -L "127.0.0.1:$OPS_PORT:$CLUSTER_IP:8080" "$LAB_SSH" \
+    ssh -N $SSH_KEEP -L "127.0.0.1:$DEMO_PORT:$CLUSTER_IP:8090" -L "127.0.0.1:$OPS_PORT:$CLUSTER_IP:8080" -- "$LAB_SSH" \
       < /dev/null >> "$WORK/tunnel.log" 2>&1 &
   else
     # -tt: the remote kubectl gets SIGHUP when this ssh ends, so it does not linger.
     # shellcheck disable=SC2086
-    ssh -tt $SSH_KEEP -L "127.0.0.1:$DEMO_PORT:127.0.0.1:$DEMO_PORT" -L "127.0.0.1:$OPS_PORT:127.0.0.1:$OPS_PORT" "$LAB_SSH" \
+    ssh -tt $SSH_KEEP -L "127.0.0.1:$DEMO_PORT:127.0.0.1:$DEMO_PORT" -L "127.0.0.1:$OPS_PORT:127.0.0.1:$OPS_PORT" -- "$LAB_SSH" \
       kubectl -n "$NS" port-forward --address 127.0.0.1 "svc/$SVC" "$DEMO_PORT:8090" "$OPS_PORT:8080" \
       < /dev/null >> "$WORK/tunnel.log" 2>&1 &
   fi
@@ -346,19 +438,36 @@ tunnel_check() {
   said="$(snippet "$WORK/tunnel.log")"
   die "the ssh tunnel exited${said:+: $said}"
 }
+# tunnel_holds PORT: lsof shows this script's ssh listening on PORT. Without
+# lsof this cannot be told; the port check before ssh started and the
+# liveness checks around every request then have to do.
+tunnel_holds() {
+  command -v lsof > /dev/null 2>&1 || return 0
+  case " $(listeners "$1") " in *" $TUNNEL_PID "*) return 0 ;; esac
+  return 1
+}
 
-# wait_reachable URL: GET URL until manteion answers at all (any HTTP status),
-# for at most SMOKE_CONNECT_TIMEOUT_S. Leaves that answer in CODE and $WORK/resp.
-# Used for GETs only: a POST is never retried.
+# wait_reachable URL: wait until this script's ssh holds both local ports,
+# then GET URL until manteion answers at all (any HTTP status), all within
+# SMOKE_CONNECT_TIMEOUT_S. An answer counts only if the ssh is alive before and
+# after it. Leaves that answer in CODE and $WORK/resp. GETs only: a POST is
+# never retried.
 wait_reachable() {
-  local url="$1" deadline=$((SECONDS + SMOKE_CONNECT_TIMEOUT_S))
+  local url="$1" deadline=$((SECONDS + SMOKE_CONNECT_TIMEOUT_S)) held=0
   while :; do
     tunnel_check
-    api GET "$url" 10
-    [ "$CODE" = 000 ] || return 0
+    if [ "$held" = 0 ] && tunnel_holds "$DEMO_PORT" && tunnel_holds "$OPS_PORT"; then held=1; fi
+    if [ "$held" = 1 ]; then
+      api GET "$url" 10
+      tunnel_check
+      [ "$CODE" = 000 ] || return 0
+    fi
     [ "$SECONDS" -lt "$deadline" ] || break
     nap 1
   done
+  if [ "$held" = 0 ]; then
+    die "after ${SMOKE_CONNECT_TIMEOUT_S}s this script's ssh (pid $TUNNEL_PID) does not hold 127.0.0.1:$DEMO_PORT and :$OPS_PORT ($DEMO_PORT: $(listener_desc "$DEMO_PORT"); $OPS_PORT: $(listener_desc "$OPS_PORT")); nothing was sent"
+  fi
   if [ "$SMOKE_TUNNEL" = clusterip ]; then
     die "manteion is unreachable through the cluster-IP tunnel (127.0.0.1:$DEMO_PORT -> $CLUSTER_IP:8090, 127.0.0.1:$OPS_PORT -> $CLUSTER_IP:8080) after ${SMOKE_CONNECT_TIMEOUT_S}s ($(answer)); if the box does not route to Service cluster IPs, retry with SMOKE_TUNNEL=port-forward"
   fi
@@ -372,7 +481,7 @@ read_edge_secret() {
   chmod 600 "$WORK/edge.hdr"
   : > "$WORK/edge.err"
   # shellcheck disable=SC2086
-  ssh $SSH_ONCE "$LAB_SSH" \
+  ssh $SSH_ONCE -- "$LAB_SSH" \
     "kubectl -n $NS get secret $EDGE_SECRET_NAME --request-timeout=20s -o 'jsonpath={.data.EDGE_SECRET}' | base64 -d" \
     < /dev/null >> "$WORK/edge.hdr" 2> "$WORK/edge.err" &
   INFLIGHT=$!
@@ -395,9 +504,10 @@ read_edge_secret() {
 }
 
 open_tunnel() {
+  check_ports_free
   if [ "$SMOKE_TUNNEL" = clusterip ]; then
     # shellcheck disable=SC2086
-    run_bg "$WORK/cip" "$WORK/cip.err" ssh $SSH_ONCE "$LAB_SSH" \
+    run_bg "$WORK/cip" "$WORK/cip.err" ssh $SSH_ONCE -- "$LAB_SSH" \
       kubectl -n "$NS" get svc "$SVC" --request-timeout=20s -o "'jsonpath={.spec.clusterIP}'" ||
       die "could not read the cluster IP of $NS/svc/$SVC over ssh: $(snippet "$WORK/cip.err")"
     CLUSTER_IP="$(tr -d ' \r\n' < "$WORK/cip")"
@@ -415,11 +525,20 @@ open_tunnel() {
 
 # --- enqueue ----------------------------------------------------------------
 # post_run CLIENT: one POST /api/v1/demo/runs as CLIENT with the edge secret.
-# Sets CODE and POSTED_ID (the run id of a 201, else ""); records every 201.
+# Sets CODE, and for a 201 POSTED_ID (the run id, else ""), POSTED_STATUS and
+# POSTED_POS (the position if it is a whole number >= 0, else ""); records
+# every 201.
 POSTED_ID=""
+POSTED_STATUS=""
+POSTED_POS=""
 post_run() {
   local client="$1"
   POSTED_ID=""
+  POSTED_STATUS=""
+  POSTED_POS=""
+  # The secret goes only through a tunnel whose ssh is still alive (and, as
+  # wait_reachable saw, holds the port).
+  tunnel_check
   POSTING="$client"
   api POST "$DEMO/api/v1/demo/runs" 30 -H "@$WORK/edge.hdr" -H "X-Demo-Client: $client" -H 'Content-Length: 0'
   POSTING=""
@@ -429,6 +548,9 @@ post_run() {
   fi
   [ "$CODE" = 201 ] || return 0
   POSTED_ID="$(jq -r 'if type == "object" and (.run_id | type) == "string" then .run_id else "" end' "$WORK/resp" 2> /dev/null || true)"
+  POSTED_STATUS="$(jq -r 'if type == "object" then (.status | tojson) else "" end' "$WORK/resp" 2> /dev/null || true)"
+  POSTED_POS="$(jq -r 'if type == "object" and (.position | type) == "number" and .position >= 0
+    and .position == (.position | floor) then (.position | tostring) else "" end' "$WORK/resp" 2> /dev/null || true)"
   if valid_id "$POSTED_ID"; then
     ENQUEUED="${ENQUEUED:+$ENQUEUED }$client=$POSTED_ID"
     [ "$MODE" != full ] || echo "run_id=$POSTED_ID client=$client"
@@ -437,24 +559,59 @@ post_run() {
     POSTED_ID=""
   fi
 }
+# check_201 PREFIX CLIENT: the last post_run's 201 body is
+# {"run_id": str, "status": "queued", "position": int}; dies otherwise.
+check_201() {
+  local p="$1" client="$2"
+  [ -n "$POSTED_ID" ] || die "${p}POST /api/v1/demo/runs as $client answered 201 without a usable run_id: $(snippet "$WORK/resp")"
+  [ "$POSTED_STATUS" = '"queued"' ] ||
+    die "${p}POST /api/v1/demo/runs as $client answered 201 with status ${POSTED_STATUS:-missing}; expected \"queued\""
+  [ -n "$POSTED_POS" ] ||
+    die "${p}POST /api/v1/demo/runs as $client answered 201 with position $(jq -c '.position' "$WORK/resp" 2> /dev/null || echo '?'); expected a whole number"
+  return 0
+}
+# check_retry_after WHAT: the last answer (a 429) carries Retry-After with a
+# positive whole number of seconds; dies otherwise.
+check_retry_after() {
+  local r
+  r="$(retry_after)"
+  case "$r" in
+    '' | 0* | *[!0-9]*)
+      die "$1 answered HTTP $CODE $(err_code) with Retry-After '${r:-absent}'; a 429 must carry a positive whole number of seconds" ;;
+  esac
+}
 
 # --- operator rules -----------------------------------------------------------
 # read_rules: sets RULES_N, RULES_NAMES and $WORK/demo-rules.json, or returns 1
-# with RULES_ERR set.
+# with RULES_ERR set. manteion's handler returns every rule as one JSON array
+# (RuleRepo.List has no limit or paging), so one GET sees them all. Anything
+# but an array of objects with a string name and a boolean enabled is an
+# error, never "no rules"; the message says what came back by type only.
 RULES_NAMES=""
 RULES_ERR=""
 read_rules() {
+  local t bad
   api GET "$OPS/api/v1/rules" 30
-  if [ "$CODE" != 200 ]; then
-    RULES_ERR="the operator API's GET /api/v1/rules answered $(answer)"
+  if [ "$CODE" = 000 ]; then
+    RULES_ERR="the operator API's GET /api/v1/rules got $(answer)"
+    return 1
+  elif [ "$CODE" != 200 ]; then
+    RULES_ERR="the operator API's GET /api/v1/rules answered HTTP $CODE $(err_code)"
     return 1
   fi
-  if ! jq '[.[] | select(type == "object" and (.name | type) == "string"
-                         and (.name | startswith("demo-run-")) and .enabled == true)]' \
-    "$WORK/resp" > "$WORK/demo-rules.json" 2> /dev/null; then
-    RULES_ERR="the operator API's GET /api/v1/rules did not return a JSON array: $(snippet "$WORK/resp")"
+  t="$(jq -rs 'if length == 1 then (.[0] | type) else "\(length) JSON values" end' "$WORK/resp" 2> /dev/null || true)"
+  case "$t" in
+    array) ;;
+    '') RULES_ERR="the operator API's GET /api/v1/rules returned a body that is not JSON, not an array of rules"; return 1 ;;
+    *" JSON values") RULES_ERR="the operator API's GET /api/v1/rules returned $t, not one array of rules"; return 1 ;;
+    *) RULES_ERR="the operator API's GET /api/v1/rules returned a JSON $t, not an array of rules"; return 1 ;;
+  esac
+  bad="$(jq '[.[] | select(type != "object" or (.name | type) != "string" or (.enabled | type) != "boolean")] | length' "$WORK/resp")"
+  if [ "$bad" != 0 ]; then
+    RULES_ERR="the operator API's GET /api/v1/rules returned an array in which $bad of $(jq length "$WORK/resp") entries are not rules with a string name and a boolean enabled"
     return 1
   fi
+  jq '[.[] | select((.name | startswith("demo-run-")) and .enabled == true)]' "$WORK/resp" > "$WORK/demo-rules.json"
   RULES_N="$(jq length "$WORK/demo-rules.json")"
   RULES_NAMES="$(jq -r 'map(.name) | join(", ")' "$WORK/demo-rules.json")"
 }
@@ -580,6 +737,7 @@ def ts:
     - (if .z == "Z" then 0
        else (if .z[0:1] == "-" then -1 else 1 end) * ((.z[1:3] | tonumber) * 3600 + (.z[4:6] | tonumber) * 60) end);
 def req: if (.result | type) == "object" then .result.requests else null end;
+def phs: if (.phases | type) == "array" then [.phases[] | if type == "object" then . else {} end] else [] end;
 . as $r
 | [$frames[0][] | select(.event == "sample" and (.data | type) == "object" and .data.run_id == $id)] as $s
 | ([$s[] | select(.data.rps != null)] | length) as $rps
@@ -592,14 +750,22 @@ def req: if (.result | type) == "object" then .result.requests else null end;
        (if .run_id != $id then "8. the end event names run \(.run_id), not \($id)" else empty end),
        (if .status != "completed"
         then "8. run \($id) ended \(.status)" + (if .reason != null then " (reason \(.reason))" else "" end) + ", not completed"
+        elif .reason != null then "8. run \($id) completed with reason \(.reason | tojson); expected null"
         else empty end),
-       (if (.phases | type) != "array" or (.phases | length) != 3
-        then "8. run \($id) has \(if (.phases | type) == "array" then (.phases | length) else 0 end) phases, not 3"
+       (if .position != null then "8. run \($id) ended with position \(.position | tojson); expected null" else empty end),
+       (if (phs | map(.name)) != ["plain", "catalog-latency-50ms", "plain-end"]
+        then "8. run \($id) has phases \(phs | map(.name | tojson) | join(", ") | if . == "" then "none" else . end); expected the preset: plain, catalog-latency-50ms, plain-end in that order"
         else empty end),
-       (if (.phases | type) == "array" then .phases[] else empty end
-        | select((req | type) != "number" or req <= 0)
-        | "8. phase \(.name) (\(.status)): result.requests is \(req // "missing"); expected more than 0"),
+       (phs[] | select(.status != "completed") | "8. phase \(.name) is \(.status | tojson); expected completed"),
+       (phs[] | select(.duration_s != 40) | "8. phase \(.name) has duration_s \(.duration_s | tojson); expected 40"),
+       (phs[] | select((req | type) != "number" or req <= 0)
+        | "8. phase \(.name): result.requests is \(req // "missing"); expected more than 0"),
+       (if (phs | length) == 3 then
+          ((phs | .[1]) | select(.fault == null) | "8. the middle phase \(.name) has fault null; expected the fault it injects"),
+          ((phs | .[0], .[2]) | select(.fault != null) | "8. phase \(.name) has fault \(.fault | tojson); expected null")
+        else empty end),
        (if $d == null then "8. run \($id) has no usable started_at and ended_at (\(.started_at), \(.ended_at))"
+        elif $d <= 0 then "8. run \($id) ended_at \(.ended_at) is not later than started_at \(.started_at)"
         elif $d > $max then "8. run \($id) took \(($d * 10 | round) / 10) s from started_at to ended_at, more than SMOKE_MAX_RUN_S=\($max)"
         else empty end),
        (if $rps < $min
@@ -665,11 +831,13 @@ do_full() {
   # 2. the operator API is not on the demo port
   api GET "$DEMO/api/v1/rules" 10
   case "$CODE" in
-    404) ;;
+    404)
+      jq -e '. == {"error": "not_found"}' "$WORK/resp" > /dev/null 2>&1 ||
+        die "2. GET /api/v1/rules on the demo port answered 404 with body '$(snippet "$WORK/resp" | cut -c1-120)'; expected {\"error\":\"not_found\"}" ;;
     2??) die "2. GET /api/v1/rules on the demo port answered HTTP $CODE; expected 404 (the operator API must not be reachable on port 8090)" ;;
     *) die "2. GET /api/v1/rules on the demo port answered $(answer); expected 404" ;;
   esac
-  log "2. GET /api/v1/rules on the demo port: 404"
+  log "2. GET /api/v1/rules on the demo port: 404 not_found"
 
   # 3. the operator API still works on its own port
   api GET "$OPS/readyz" 10
@@ -679,7 +847,7 @@ do_full() {
   # 4. first enqueue
   post_run smoke-a
   case "$CODE" in
-    201) [ -n "$POSTED_ID" ] || die "4. POST /api/v1/demo/runs as smoke-a answered 201 without a usable run_id: $(snippet "$WORK/resp")" ;;
+    201) check_201 "4. " smoke-a ;;
     429)
       r=""
       [ "$(err_code)" = rate_limited ] && r="; each client may enqueue once per 5 minutes, so wait before running full again"
@@ -689,13 +857,17 @@ do_full() {
     *) die "4. POST /api/v1/demo/runs as smoke-a answered $(answer); expected 201" ;;
   esac
   a="$POSTED_ID"
-  log "4. smoke-a: 201, run $a, position $(jq -r '.position' "$WORK/resp" 2> /dev/null || echo '?')"
+  [ "$POSTED_POS" = 0 ] ||
+    die "4. the queue was not empty when the smoke started: smoke-a's run $a is at position $POSTED_POS, not 0. Wait until GET /api/v1/demo/state shows an empty queue (runs end within a few minutes) and smoke-a's five-minute enqueue limit has passed, then run full again"
+  log "4. smoke-a: 201, run $a, status queued, position 0"
   start_stream "$a"
 
   # 5. a second enqueue by the same client
   post_run smoke-a
   case "$CODE:$(err_code)" in
-    429:client_has_run | 429:rate_limited) log "5. smoke-a again: $(answer)" ;;
+    429:client_has_run | 429:rate_limited)
+      check_retry_after "5. the second POST as smoke-a"
+      log "5. smoke-a again: $(answer)" ;;
     201:*) die "5. a second POST as smoke-a was accepted (201, run ${POSTED_ID:-?}); expected 429 client_has_run or rate_limited" ;;
     *) die "5. a second POST as smoke-a answered $(answer); expected 429 client_has_run or rate_limited" ;;
   esac
@@ -705,14 +877,16 @@ do_full() {
     for client in smoke-b smoke-c; do
       post_run "$client"
       case "$CODE" in
-        201) [ -n "$POSTED_ID" ] || die "6. POST as $client answered 201 without a usable run_id: $(snippet "$WORK/resp")" ;;
+        201) check_201 "6. " "$client" ;;
         *) die "6. POST /api/v1/demo/runs as $client answered $(answer); expected 201" ;;
       esac
-      log "6. $client: 201, run $POSTED_ID, position $(jq -r '.position' "$WORK/resp" 2> /dev/null || echo '?')"
+      log "6. $client: 201, run $POSTED_ID, status queued, position $POSTED_POS"
     done
     post_run smoke-d
     case "$CODE:$(err_code)" in
-      429:queue_full) log "6. smoke-d: $(answer)" ;;
+      429:queue_full)
+        check_retry_after "6. the fourth POST (smoke-d)"
+        log "6. smoke-d: $(answer)" ;;
       201:*) die "6. a fourth POST (smoke-d) was accepted with three runs queued (201, run ${POSTED_ID:-?}); expected 429 queue_full" ;;
       *) die "6. a fourth POST (smoke-d) answered $(answer); expected 429 queue_full" ;;
     esac
@@ -747,30 +921,37 @@ do_full() {
     log "9. GET /api/v1/demo/runs/$a: 200, $st"
   fi
 
-  # 10. the queue empties
-  log "10. waiting up to ${SMOKE_QUEUE_TIMEOUT_S}s for the queue to empty"
+  # 10. the queue drains: queue empty and nothing running, on two polls in a
+  # row (one poll could fall between a run leaving the queue and its teardown).
+  log "10. waiting up to ${SMOKE_QUEUE_TIMEOUT_S}s for the queue to drain"
   deadline=$((SECONDS + SMOKE_QUEUE_TIMEOUT_S))
+  drained=0
   while :; do
     tunnel_check
     api GET "$DEMO/api/v1/demo/state" 10
     q=""
     if [ "$CODE" = 200 ]; then
-      q="$(jq -r 'if (.queue | type) == "array" then (.queue | length) else "" end' "$WORK/resp" 2> /dev/null || true)"
+      q="$(jq -r 'if (.queue | type) != "array" then ""
+        elif (.queue | length) == 0 and .running == null then "drained"
+        else "busy" end' "$WORK/resp" 2> /dev/null || true)"
       line="$(jq -r '"queue: " + (if (.queue | length) == 0 then "empty"
         else [.queue[] | "\(.run_id) \(.status) at \(.position)"] | join(", ") end)
-        + (if .running != null then "; running phase \(.running.phase)" else "" end)' "$WORK/resp" 2> /dev/null || true)"
+        + (if .running != null then "; running \(.running.run_id) phase \(.running.phase)" else "; nothing running" end)' \
+        "$WORK/resp" 2> /dev/null || true)"
       if [ -n "$line" ] && [ "$line" != "$last_line" ]; then log "10. $line"; last_line="$line"; fi
-      [ -n "$q" ] || log "10. GET /api/v1/demo/state has no queue array: $(snippet "$WORK/resp")"
-      [ "$q" != 0 ] || break
+      [ -n "$q" ] || log "10. GET /api/v1/demo/state has no queue array"
     else
       log "10. GET /api/v1/demo/state: $(answer)"
     fi
+    if [ "$q" = drained ]; then drained=$((drained + 1)); else drained=0; fi
+    [ "$drained" -lt 2 ] || break
     if [ "$SECONDS" -ge "$deadline" ]; then
-      fail "10. the queue was not empty after ${SMOKE_QUEUE_TIMEOUT_S}s (${last_line:-no readable state})"
+      fail "10. the queue had not drained (empty queue and nothing running on two polls in a row) after ${SMOKE_QUEUE_TIMEOUT_S}s (${last_line:-no readable state})"
       break
     fi
     nap "$SMOKE_POLL_S"
   done
+  [ "$drained" -lt 2 ] || log "10. drained: empty queue and nothing running on two polls in a row"
 
   # 11. recent lists the run
   api GET "$DEMO/api/v1/demo/runs/recent" 20
@@ -822,9 +1003,9 @@ do_enqueue() {
   post_run "$SMOKE_CLIENT"
   case "$CODE" in
     201)
-      [ -n "$POSTED_ID" ] || die "POST /api/v1/demo/runs answered 201 without a usable run_id: $(snippet "$WORK/resp")"
+      check_201 "" "$SMOKE_CLIENT"
       echo "run_id=$POSTED_ID"
-      log "queued as client $SMOKE_CLIENT at position $(jq -r '.position' "$WORK/resp" 2> /dev/null || echo '?')"
+      log "queued as client $SMOKE_CLIENT at position $POSTED_POS"
       if [ -n "$OUT" ]; then cp "$WORK/resp" "$OUT"; log "201 body written to $OUT"; fi ;;
     403) die "POST /api/v1/demo/runs answered $(answer): manteion refused the edge secret from Secret $NS/$EDGE_SECRET_NAME" ;;
     *) die "POST /api/v1/demo/runs as client $SMOKE_CLIENT answered $(answer); expected 201" ;;
@@ -856,6 +1037,9 @@ do_rules() {
   fi
 }
 
+# Every function exists and the traps are set: from here on any exit,
+# a signal included, removes the work directory.
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/lab-demo-smoke.XXXXXX")"
 open_tunnel
 case "$MODE" in
   full) do_full ;;
