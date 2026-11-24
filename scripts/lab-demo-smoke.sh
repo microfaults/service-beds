@@ -5,23 +5,26 @@
 #   127.0.0.1:18080 -> Service faults-lab/manteion port 8080 (the operator API)
 #
 #   scripts/lab-demo-smoke.sh [full|enqueue|show RUN_ID|rules] [--out FILE]
+#   scripts/lab-demo-smoke.sh gate [--repeat N] [--scenario ID] [--out FILE]
 #
 # See usage() below for the modes, the environment and the exit codes.
 #
 # Safety: the script changes nothing on the server except the runs it queues.
 # Those end by themselves (the demo API has no cancel route); when the script
-# stops early it names every run it queued. In the default tunnel mode nothing
-# runs or listens on the box. The edge secret (enqueue and full only) is read
-# over ssh straight into a mode-600 header file in a private work directory
-# and handed to curl as -H @file: it is never printed, never in a variable and
-# never on a command line. In those two modes it rides on every request to the
-# demo port, as the public edge sends it, and on nothing else. It goes only to
-# a port this script's own ssh holds: the script refuses to start when anything
-# already listens on 18090 or 18080, and attaches the secret only after lsof
-# has shown its ssh listening on both, checking just before each such request
-# that the ssh still runs. curl runs with -q and --noproxy '*', so neither a
-# curl config file nor a proxy variable can log or divert it. Every exit path
-# stops the event stream, closes the tunnel and removes the work directory.
+# stops early it names the runs it queued (gate: those it has not seen end).
+# In the default tunnel mode nothing runs or listens on the box; gate also
+# reads the namespace's pods and pod metrics over ssh (read-only, never a
+# Secret). The edge secret (enqueue, full and gate) is read over ssh straight
+# into a mode-600 header file in a private work directory and handed to curl
+# as -H @file: it is never printed, never in a variable and never on a command
+# line. In those modes it rides on every request to the demo port, as the
+# public edge sends it, and on nothing else. It goes only to a port this
+# script's own ssh holds: the script refuses to start when anything already
+# listens on 18090 or 18080, and attaches the secret only after lsof has shown
+# its ssh listening on both, checking just before each such request that the
+# ssh still runs. curl runs with -q and --noproxy '*', so neither a curl config
+# file nor a proxy variable can log or divert it. Every exit path stops the
+# event stream, closes the tunnel and removes the work directory.
 # Unlike lab-smoke.sh the tunnel does not outlive a signal: no cleanup step
 # needs to reach manteion.
 set -euo pipefail
@@ -29,6 +32,7 @@ set -euo pipefail
 usage() {
   cat <<'EOF'
 Usage: scripts/lab-demo-smoke.sh [full|enqueue|show RUN_ID|rules] [--out FILE]
+       scripts/lab-demo-smoke.sh gate [--repeat N] [--scenario ID] [--out FILE]
 
 Exercises manteion's public demo routes (Service port 8090) from the LAN.
 Each run opens one ssh tunnel to the k3s box and closes it on exit:
@@ -36,7 +40,8 @@ Each run opens one ssh tunnel to the k3s box and closes it on exit:
   127.0.0.1:18080 -> manteion:8080 (operator API)
 
 Modes:
-  full (default)  in order, stopping at the first failure:
+  full (default)  touches all seven demo routes; in order, stopping at the
+                  first failure:
                     1. GET /api/v1/demo/health is 200
                     2. reads need no secret: GET /api/v1/demo/state without
                        the edge secret (as client smoke-no-secret) is 200;
@@ -46,45 +51,106 @@ Modes:
                     3. GET /api/v1/rules on the demo port is 404
                        {"error":"not_found"}
                     4. the operator API's GET /readyz is 200
-                    5. POST /api/v1/demo/runs as client smoke-a is 201 with
-                       status queued at position 0 (the queue was empty)
-                    6. the same POST as smoke-a again is 429
+                    5. GET /api/v1/demo/scenarios is 200 with at least 4
+                       scenarios and exactly one default; the ids are
+                       unique, and each scenario has the phases baseline
+                       (no fault), memory and cpu (fault memory and cpu,
+                       each naming a target service and an intensity)
+                    6. a POST naming a made-up scenario id (as client
+                       smoke-bad-scenario) is 400 bad_request
+                    7. POST /api/v1/demo/runs as client smoke-a with no body
+                       is 201 with status queued at position 0 (the queue
+                       was empty), and GET /api/v1/demo/runs/{id} shows the
+                       run is the default scenario
+                    8. the same POST as smoke-a again is 429
                        (client_has_run or rate_limited)
-                    7. POST as smoke-b and as smoke-c is 201 (status queued,
-                       a whole-number position), as smoke-d 429 queue_full
-                       (SMOKE_FILL_QUEUE=0 skips step 7)
+                    9. POST as smoke-b with body {"scenario": <the first
+                       scenario that is not the default>} and as smoke-c
+                       with body {} are 201 (status queued, a whole-number
+                       position), and each run reads back as that scenario
+                       (smoke-c's as the default); as smoke-d 429 queue_full
+                       (SMOKE_FILL_QUEUE=0 skips step 9)
                     Every 429 must carry Retry-After: <positive whole number>.
-                    8. smoke-a's event stream reaches its end event
+                   10. smoke-a's event stream reaches its end event
                   then, all checked and reported together:
-                    9. the run is the preset and completed: status completed,
-                       reason and position null; phases plain,
-                       catalog-latency-50ms, plain-end in that order, each
-                       completed with duration_s 40 and result.requests > 0,
-                       a fault on the middle one only; ended_at later than
-                       started_at by at most SMOKE_MAX_RUN_S; and the stream
-                       carried at least 20 sample events with a non-null rps
-                   10. GET /api/v1/demo/runs/{id} is 200 with the same status
-                   11. GET /api/v1/demo/state shows an empty queue and no
+                   11. the run is the default scenario and completed: status
+                       completed, reason and position null, scenario the
+                       default's id; phases baseline, memory, cpu in that
+                       order, each completed with duration_s 40 and
+                       result.requests > 0; baseline without a fault, memory
+                       and cpu with fault memory and cpu on the target and at
+                       the intensity the catalog gives; fault_observed true on
+                       both fault phases (null is a warning naming the phase,
+                       false or a missing field a failure); ended_at later
+                       than started_at by at most SMOKE_MAX_RUN_S; and the
+                       stream carried at least 20 sample events with a
+                       non-null rps
+                   12. GET /api/v1/demo/runs/{id} is 200 with the same status
+                   13. GET /api/v1/demo/state shows an empty queue and no
                        running run on two polls in a row
-                   12. GET /api/v1/demo/runs/recent lists the run
-                   13. the operator API's GET /api/v1/rules is a JSON array
+                   14. GET /api/v1/demo/runs/recent lists the run
+                   15. the operator API's GET /api/v1/rules is a JSON array
                        of rules and none named demo-run-* is enabled
-                  The stream is opened as soon as step 5 returns, so no
-                  event is missed. With the queue filled, full waits for
+                  The stream is opened as soon as step 7's POST returns, so
+                  no event is missed. With the queue filled, full waits for
                   three runs back to back (about 7 minutes on the lab). A
                   client may enqueue once per 5 minutes: wait that long
                   before running full again.
-  enqueue         POST one run as client $SMOKE_CLIENT; prints run_id=<id>
+  enqueue         POST one run (no body: the default scenario) as client
+                  $SMOKE_CLIENT; prints run_id=<id>
   show RUN_ID     prints the Run JSON of RUN_ID as manteion returns it
   rules           prints enabled_demo_rules=<n>: the rules in the operator
                   API's GET /api/v1/rules named demo-run-* with enabled true
+  gate            proves scenarios before release. It starts only when GET
+                  /api/v1/demo/health is 200 and GET /api/v1/demo/scenarios
+                  is a usable catalog (checked as in full's step 5, with at
+                  least one scenario). For each scenario in the catalog's
+                  order (or only --scenario ID), N runs (--repeat N, default
+                  1, at most 100) one after another, each POSTed with body
+                  {"scenario": ID} as a new client
+                  gate-<scenario>-<n>-<8 random hex characters> and followed
+                  on its event stream to its end event. A 429 is waited out
+                  as its Retry-After asks (then the same POST again; at most
+                  SMOKE_QUEUE_TIMEOUT_S in all); with a new client per run
+                  that is not expected. The run's reads and its stream go
+                  as its client, with the edge secret, like full's.
+                  Before the first run and after each run, ONE ssh call reads
+                  every pod of namespace faults-lab, read-only: name, UID
+                  and, per container, the restart count and the last
+                  termination's reason and time; and, best effort, kubectl
+                  top pod. A pod that is gone or has a new UID, or a
+                  container whose restart count rose, is a restart; a last
+                  termination reason OOMKilled that is new since the read
+                  before is an OOM kill. After a restart or an OOM kill, and
+                  after a POST that is not 201 or a pod read that fails, no
+                  new run is started (the current one is always followed to
+                  its end first). At the end, also after a failure or an
+                  interrupt, it prints one line per scenario on stdout:
+                    scenario=ID runs=N completed=N memory_observed=T/F/N
+                    cpu_observed=T/F/N restarts=N oom_kills=N
+                    target_memory=SERVICE:BEFORE->AFTER[,...]
+                  runs counts the runs gate tried (a refused POST included);
+                  completed those that ended completed as the scenario they
+                  asked for (its id; phases baseline, memory, cpu, all
+                  completed, the fault phases on the catalog's target and
+                  intensity); memory_observed and cpu_observed count that
+                  phase's fault_observed true/false/null; target_memory is
+                  kubectl top's memory of the scenario's target pods before
+                  its first run and after its last (n/a when the metrics are
+                  unavailable, which is never a failure). gate fails (exit 1)
+                  when any run did not complete, any fault_observed was false
+                  or missing (null is reported, not a failure), or any pod
+                  restarted or was OOM-killed. A run takes about 2.5 minutes
+                  on the lab. A scenario is released after ten clean runs:
+                    scripts/lab-demo-smoke.sh gate --repeat 10
 
-Like the public edge, full and enqueue send the edge secret and a client id
-(X-Demo-Client: smoke-a in full, $SMOKE_CLIENT in enqueue) on every request
-to the demo port, reads and the event stream included, so manteion counts
-them per client. Only step 2's two requests leave it out on purpose. show
-and rules send neither and so are manteion's one shared client "local"; they
-need no Secret read. Requests to the operator port never carry the secret.
+Like the public edge, full, enqueue and gate send the edge secret and a
+client id (X-Demo-Client: smoke-a in full, $SMOKE_CLIENT in enqueue, the
+run's client in gate) on every request to the demo port, reads and the
+event stream included, so manteion counts them per client. Only full's
+step 2 leaves it out on purpose, on two requests. show and rules send
+neither and so are manteion's one shared client "local"; they need no
+Secret read. Requests to the operator port never carry the secret.
 
 Every mode refuses to start while anything listens on 127.0.0.1:18090 or
 127.0.0.1:18080 (a tunnel left by lab-smoke.sh holds 18080), and sends no
@@ -99,12 +165,19 @@ Every curl runs with -q (no ~/.curlrc or other curl config) and
 request goes straight to the local tunnel port.
 
 Options:
-  --out FILE   also write JSON to FILE. full: a summary written on pass and
-               fail, {verdict, failures, runs:[{client, run_id}], run,
-               duration_s, samples:{total, with_rps}, other_runs,
-               enabled_demo_rules}; enqueue: the 201 body; show: the Run
-               JSON; rules: {enabled_demo_rules, names}
-  -h, --help   show this text
+  --out FILE      also write JSON to FILE. full: a summary written on pass and
+                  fail, {verdict, failures, warnings, runs:[{client, run_id}],
+                  run, duration_s, samples:{total, with_rps, with_target},
+                  other_runs, enabled_demo_rules}; enqueue: the 201 body; show:
+                  the Run JSON; rules: {enabled_demo_rules, names}; gate: a
+                  summary written on every exit after its first pod read,
+                  {verdict, repeat, scenarios:[{id, runs, completed,
+                  fault_observed:{memory, cpu: each {true, false, null}},
+                  restarts, oom_kills, target_memory:{SERVICE:{before,
+                  after}}, run_ids}], failures}
+  --repeat N      gate only: runs per scenario (1 to 100; default 1)
+  --scenario ID   gate only: just this scenario (an id the catalog lists)
+  -h, --help      show this text
 
 Environment:
   LAB_SSH      ssh destination of the k3s box (user@host); required. Never
@@ -121,28 +194,31 @@ Environment:
                Every ssh call adds -o ControlMaster=no -o ControlPath=none,
                so a multiplexing ssh config cannot keep a master (and the
                forwards) alive after the script exits.
-  SMOKE_FILL_QUEUE         1 (default) or 0: 0 skips step 7 of full
+  SMOKE_FILL_QUEUE         1 (default) or 0: 0 skips step 9 of full
   SMOKE_CLIENT             X-Demo-Client of enqueue (default smoke-enqueue;
                            letters, digits, '.', '_' and '-', at most 200)
-  SMOKE_MAX_RUN_S          step 9's bound on started_at..ended_at (default 210)
-  SMOKE_STREAM_MAX_S       curl --max-time of the event stream (default 330,
+  SMOKE_MAX_RUN_S          step 11's bound on the run's duration (default 210)
+  SMOKE_STREAM_MAX_S       curl --max-time of an event stream (default 330,
                            a little above manteion's 5 min run cap)
-  SMOKE_QUEUE_TIMEOUT_S    step 11's wait for the drain (default 900)
+  SMOKE_QUEUE_TIMEOUT_S    step 13's wait for the drain; in gate, the most a
+                           run's POST waits out 429s (default 900)
   SMOKE_CONNECT_TIMEOUT_S  wait for the tunnel to answer (default 30)
-  SMOKE_POLL_S             step 11's poll interval (default 5)
+  SMOKE_POLL_S             step 13's poll interval (default 5)
   The numeric settings take whole numbers of at least 1.
 
-The edge secret, needed by enqueue and full, comes from Secret
+The edge secret, needed by enqueue, full and gate, comes from Secret
 faults-lab/manteion-demo-edge (key EDGE_SECRET), read over ssh.
 
-Output: progress and errors go to stderr. full prints
-run_id=<id> client=<client> on stdout for each run it queues as soon as the
-run exists, then a per-phase table of smoke-a's run and enabled_demo_rules=<n>.
+Output: progress and errors go to stderr. full and gate print
+run_id=<id> client=<client> on stdout for each run they queue as soon as
+the run exists; then full prints a per-phase table of smoke-a's run and
+enabled_demo_rules=<n>, and gate its scenario lines.
 
-Exit status: 0 full passed, or another mode did its job (rules exits 0
-whatever the count); 1 a check failed, or a route, the tunnel or ssh failed;
-2 bad usage, including a missing LAB_SSH; 129/130/143 interrupted by
-HUP/INT/TERM. Requires ssh, curl and jq.
+Exit status: 0 full or gate passed, or another mode did its job (rules exits
+0 whatever the count); 1 a check failed, or a route, the tunnel or ssh
+failed; 2 bad usage, including a missing LAB_SSH, and a --scenario that the
+catalog does not list (found once the catalog is read, before any run);
+129/130/143 interrupted by HUP/INT/TERM. Requires ssh, curl and jq.
 EOF
 }
 
@@ -151,7 +227,8 @@ usage_error() { log "$*"; usage >&2; exit 2; }
 env_error() { log "$*"; exit 2; }
 
 # Run ids are id.New("demo"): demo-<uuid>. Anything else is refused before it
-# becomes part of a URL path.
+# becomes part of a URL path. Scenario ids (from --scenario or the catalog)
+# must pass the same test before they go into a body or a client id.
 valid_id() {
   case "$1" in '' | -* | *[!A-Za-z0-9_-]*) return 1 ;; esac
   [ "${#1}" -le 128 ]
@@ -164,6 +241,9 @@ valid_client() {
 MODE=""
 RUN_ARG=""
 OUT=""
+GATE_REPEAT=""
+GATE_SCENARIO=""
+GATE_OPTS=""      # non-empty when a gate option was given
 while [ $# -gt 0 ]; do
   case "$1" in
     -h | --help) usage; exit 0 ;;
@@ -171,6 +251,14 @@ while [ $# -gt 0 ]; do
       [ $# -ge 2 ] && [ -n "$2" ] || usage_error "--out needs a file"
       OUT="$2"; shift 2 ;;
     --out=*) OUT="${1#--out=}"; [ -n "$OUT" ] || usage_error "--out needs a file"; shift ;;
+    --repeat)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage_error "--repeat needs a number"
+      GATE_REPEAT="$2"; GATE_OPTS="$GATE_OPTS --repeat"; shift 2 ;;
+    --repeat=*) GATE_REPEAT="${1#--repeat=}"; GATE_OPTS="$GATE_OPTS --repeat"; shift ;;
+    --scenario)
+      [ $# -ge 2 ] && [ -n "$2" ] || usage_error "--scenario needs a scenario id"
+      GATE_SCENARIO="$2"; GATE_OPTS="$GATE_OPTS --scenario"; shift 2 ;;
+    --scenario=*) GATE_SCENARIO="${1#--scenario=}"; GATE_OPTS="$GATE_OPTS --scenario"; shift ;;
     -*) usage_error "unknown option: $1" ;;
     *)
       if [ -z "$MODE" ]; then
@@ -185,12 +273,24 @@ while [ $# -gt 0 ]; do
 done
 MODE="${MODE:-full}"
 case "$MODE" in
-  full | enqueue | rules) ;;
+  full | enqueue | rules | gate) ;;
   show)
     [ -n "$RUN_ARG" ] || usage_error "show needs a RUN_ID"
     valid_id "$RUN_ARG" || usage_error "RUN_ID must be a run id such as demo-<uuid> (letters, digits, '_' and '-')" ;;
   *) usage_error "unknown mode: $MODE" ;;
 esac
+if [ "$MODE" = gate ]; then
+  GATE_REPEAT="${GATE_REPEAT:-1}"
+  case "$GATE_REPEAT" in '' | *[!0-9]*) usage_error "--repeat must be a whole number from 1 to 100" ;; esac
+  [ "${#GATE_REPEAT}" -le 3 ] || usage_error "--repeat must be a whole number from 1 to 100"
+  GATE_REPEAT=$((10#$GATE_REPEAT))
+  [ "$GATE_REPEAT" -ge 1 ] && [ "$GATE_REPEAT" -le 100 ] || usage_error "--repeat must be a whole number from 1 to 100"
+  if [ -n "$GATE_SCENARIO" ]; then
+    valid_id "$GATE_SCENARIO" || usage_error "--scenario must be a scenario id (letters, digits, '_' and '-', at most 128)"
+  fi
+elif [ -n "$GATE_OPTS" ]; then
+  usage_error "--repeat and --scenario go only with mode gate"
+fi
 
 : "${SMOKE_TUNNEL:=clusterip}" "${SMOKE_FILL_QUEUE:=1}" "${SMOKE_CLIENT:=smoke-enqueue}"
 : "${SMOKE_MAX_RUN_S:=210}" "${SMOKE_STREAM_MAX_S:=330}" "${SMOKE_QUEUE_TIMEOUT_S:=900}"
@@ -219,6 +319,13 @@ die() {
 for tool in ssh curl jq; do
   command -v "$tool" > /dev/null 2>&1 || die "$tool is required but not on PATH"
 done
+# gate: a random part for its client ids, so that two gates within the
+# per-client enqueue interval never share a client.
+GATE_SUFFIX=""
+if [ "$MODE" = gate ]; then
+  GATE_SUFFIX="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+  [ "${#GATE_SUFFIX}" -eq 8 ] || die "could not make a random client id suffix from /dev/urandom"
+fi
 
 NS=faults-lab
 SVC=manteion
@@ -237,16 +344,20 @@ CLUSTER_IP=""
 INFLIGHT=""       # pid of the curl, ssh or sleep the script is waiting on
 POSTING=""        # client of a POST without an answer yet
 UNSURE=""         # clients whose POST got no HTTP answer: a run may exist
-ENQUEUED=""       # "client=run_id ..." for every 201 this run received
+ENQUEUED=""       # "client=run_id ..." for every 201 this run received (gate: those not seen to end)
 RULES_N=""
 TUNNEL_HELD=0     # 1 once lsof showed this script's ssh holding both ports
-# full and enqueue talk to the demo port as the public edge does: the edge
-# secret and a client id on every request (see demo_api).
+GATE_STARTED=0    # 1 once gate has read the catalog and the pods: it then always prints its summary
+GATE_STOP=0       # 1 when gate must start no new run
+# full, enqueue and gate talk to the demo port as the public edge does: the
+# edge secret and a client id on every request (see demo_api). gate sets
+# READ_CLIENT to each run's own client while it follows that run.
 EDGE=0
 READ_CLIENT=""
 case "$MODE" in
   full) EDGE=1; READ_CLIENT=smoke-a ;;
   enqueue) EDGE=1; READ_CLIENT="$SMOKE_CLIENT" ;;
+  gate) EDGE=1; READ_CLIENT="gate-$GATE_SUFFIX" ;;
 esac
 # WORK is created at the bottom of the file, after the traps below are set
 # and every function cleanup may call exists.
@@ -294,6 +405,9 @@ cleanup() {
   fi
   if [ "$MODE" = full ] && [ -n "$OUT" ]; then
     write_summary "$rc" || log "warning: could not write the summary to $OUT"
+  fi
+  if [ "$MODE" = gate ] && [ "$GATE_STARTED" = 1 ]; then
+    gate_summary "$rc" || log "warning: could not print the gate's summary"
   fi
   stop_tunnel
   if [ -n "$WORK" ] && [ -d "$WORK" ]; then
@@ -508,7 +622,7 @@ edge_ready() {
   tunnel_check
 }
 # demo_api METHOD PATH MAX_TIME CLIENT [CURL_ARGS...]: one request to the demo
-# port. In full and enqueue it carries the edge secret (-H @file) and
+# port. In full, enqueue and gate it carries the edge secret (-H @file) and
 # X-Demo-Client (CLIENT, or READ_CLIENT when CLIENT is ""), as the public edge
 # sends every request; in show and rules neither (manteion's shared client
 # "local"). Requests to the operator port go through api and never carry them.
@@ -527,9 +641,10 @@ demo_api() {
 # ports, then GET PATH on that port until manteion answers at all (any HTTP
 # status), all within SMOKE_CONNECT_TIMEOUT_S. An answer counts only if the ssh
 # is alive before and after it. A demo-port GET goes through demo_api, so in
-# full and enqueue it is the first request to carry the edge secret, and only
-# after the ports were shown to be this script's. Leaves that answer in CODE
-# and $WORK/resp. GETs only: a POST is never retried.
+# full, enqueue and gate it is the first request to carry the edge secret, and
+# only after the ports were shown to be this script's. Leaves that answer in
+# CODE and $WORK/resp. GETs only: a POST is never retried here (gate repeats a
+# POST only after a 429, an answer that queued nothing).
 wait_reachable() {
   local port="$1" path="$2" deadline=$((SECONDS + SMOKE_CONNECT_TIMEOUT_S)) held=0
   while :; do
@@ -605,22 +720,27 @@ open_tunnel() {
 }
 
 # --- enqueue ----------------------------------------------------------------
-# post_run CLIENT: one POST /api/v1/demo/runs as CLIENT with the edge secret.
-# Sets CODE, and for a 201 POSTED_ID (the run id, else ""), POSTED_STATUS and
-# POSTED_POS (the position if it is a whole number >= 0, else ""); records
-# every 201.
+# post_run CLIENT [BODY_FILE]: one POST /api/v1/demo/runs as CLIENT with the
+# edge secret, with no body or with the JSON in BODY_FILE (made here with jq,
+# never from a server's text). Sets CODE, and for a 201 POSTED_ID (the run id,
+# else ""), POSTED_STATUS and POSTED_POS (the position if it is a whole number
+# >= 0, else ""); records every 201.
 POSTED_ID=""
 POSTED_STATUS=""
 POSTED_POS=""
 post_run() {
-  local client="$1"
+  local client="$1" body="${2:-}"
   POSTED_ID=""
   POSTED_STATUS=""
   POSTED_POS=""
   # demo_api attaches the secret only through a tunnel shown to be this
   # script's and whose ssh is still alive.
   POSTING="$client"
-  demo_api POST /api/v1/demo/runs 30 "$client" -H 'Content-Length: 0'
+  if [ -n "$body" ]; then
+    demo_api POST /api/v1/demo/runs 30 "$client" -H 'Content-Type: application/json' --data-binary "@$body"
+  else
+    demo_api POST /api/v1/demo/runs 30 "$client" -H 'Content-Length: 0'
+  fi
   POSTING=""
   if [ "$CODE" = 000 ]; then
     UNSURE="${UNSURE:+$UNSURE }$client"
@@ -633,7 +753,7 @@ post_run() {
     and .position == (.position | floor) then (.position | tostring) else "" end' "$WORK/resp" 2> /dev/null || true)"
   if valid_id "$POSTED_ID"; then
     ENQUEUED="${ENQUEUED:+$ENQUEUED }$client=$POSTED_ID"
-    [ "$MODE" != full ] || echo "run_id=$POSTED_ID client=$client"
+    case "$MODE" in full | gate) echo "run_id=$POSTED_ID client=$client" ;; esac
   else
     ENQUEUED="${ENQUEUED:+$ENQUEUED }$client=(unreadable-id)"
     POSTED_ID=""
@@ -753,8 +873,9 @@ PROGRESS_JQ='.[$from:][]
     else "event \(.event)" end
   | "lab-demo-smoke:   " + .'
 
-# start_stream RUN_ID: follow the run's events in the background; in full the
-# stream carries the edge secret and client id like every demo request.
+# start_stream RUN_ID: follow the run's events in the background; in full and
+# gate the stream carries the edge secret and client id like every demo
+# request.
 start_stream() {
   local id="$1"
   : > "$WORK/events.raw"
@@ -779,12 +900,17 @@ frame_count() { jq length "$WORK/frames.json" 2> /dev/null || echo 0; }
 has_end() { jq -e 'any(.[]; .event == "end")' "$WORK/frames.json" > /dev/null 2>&1; }
 show_progress() { jq -r --argjson from "$1" "$PROGRESS_JQ" "$WORK/frames.json" >&2 2> /dev/null || true; }
 
-# follow_stream RUN_ID: wait for the stream started by start_stream to close
-# (or for 5 s after its end event), logging its events; dies unless it was a
-# 200 that carried an end event. Leaves the events in $WORK/frames.json.
+# follow_stream RUN_ID PREFIX: wait for the stream started by start_stream to
+# close (or for 5 s after its end event), logging its events. Returns 0 when it
+# was a 200 that carried an end event, whose Run it leaves in $WORK/end.json;
+# otherwise sets STREAM_FAIL (prefixed with PREFIX, such as "10. ") and
+# returns 1. A dead tunnel still ends the script. Leaves the events in
+# $WORK/frames.json.
+STREAM_FAIL=""
 follow_stream() {
-  local id="$1" seen=0 n end_at="" rc=0 code="" ctype="" why last
-  log "8. following the event stream of run $id (at most ${SMOKE_STREAM_MAX_S}s)"
+  local id="$1" p="$2" seen=0 n end_at="" rc=0 code="" ctype="" why last
+  STREAM_FAIL=""
+  log "${p}following the event stream of run $id (at most ${SMOKE_STREAM_MAX_S}s)"
   while kill -0 "$STREAM_PID" 2> /dev/null; do
     tunnel_check
     nap 1
@@ -808,7 +934,8 @@ follow_stream() {
     cp "$WORK/events.raw" "$WORK/resp"
     if [ -n "$code" ] && [ "$code" != 000 ]; then CODE="$code"; else CODE=000; cp "$WORK/stream.err" "$WORK/curl.err"; fi
     : > "$WORK/hdrs"
-    die "8. GET /api/v1/demo/runs/$id/events answered $(answer); expected 200 text/event-stream"
+    STREAM_FAIL="${p}GET /api/v1/demo/runs/$id/events answered $(answer); expected 200 text/event-stream"
+    return 1
   fi
   case "$ctype" in text/event-stream*) ;; *) log "warning: the event stream's Content-Type is '${ctype:-none}', not text/event-stream" ;; esac
   if ! has_end; then
@@ -823,13 +950,105 @@ follow_stream() {
                                  elif .event == "phase" then " \(.data.phase) \(.data.status)"
                                  elif .data.phase != null then " in phase \(.data.phase)"
                                  else "" end) end' "$WORK/frames.json" 2> /dev/null || echo unknown)"
-    die "8. the event stream of run $id ended before its end event ($why) after $n events; the last: $last"
+    STREAM_FAIL="${p}the event stream of run $id ended before its end event ($why) after $n events; the last: $last"
+    return 1
   fi
   jq '[.[] | select(.event == "end")] | last | .data' "$WORK/frames.json" > "$WORK/end.json"
-  log "8. end event received after $n events"
+  log "${p}end event received after $n events"
 }
 
-# --- full: the run's result (step 9) ------------------------------------------
+# --- the scenario catalog -------------------------------------------------------
+# CATALOG_JQ (jq -s, with $min): what is wrong with a GET /api/v1/demo/scenarios
+# body, as an array of messages (empty when it is usable): one JSON object
+# whose "scenarios" array has at least $min entries; ids unique, letters,
+# digits, '_' and '-' (at most 128, not starting with '-'); exactly one
+# default; and each scenario's phases baseline (no fault), memory and cpu
+# (fault memory and cpu, each on a service name, with an intensity). Only the
+# phase names and fault kinds are fixed here; ids, targets and intensities come
+# from the catalog.
+# shellcheck disable=SC2016
+CATALOG_JQ='
+def okid: type == "string" and test("^[A-Za-z0-9_][A-Za-z0-9_-]{0,127}$");
+def oktarget: type == "string" and test("^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$");
+def names: [.phases[]? | if type == "object" then .name else null end];
+if length != 1 then ["is \(length) JSON values, not one object"]
+else .[0]
+  | if type != "object" or (.scenarios | type) != "array" then ["is not an object with a scenarios array"]
+    else .scenarios as $s
+    | [ (if ($s | length) < $min then "lists \($s | length) scenario(s); expected at least \($min)" else empty end),
+        ($s | to_entries[] | .key as $i | .value
+         | if type != "object" then "has entry \($i) that is not an object"
+           elif (.id | okid | not) then "has entry \($i) with id \(.id | tojson | .[:80]); expected letters, digits, _ and -"
+           else . as $e
+           | (if (.default | type) != "boolean"
+              then "has scenario \($e.id) with default \(.default | tojson | .[:40]); expected true or false" else empty end),
+             (if (.phases | type) != "array" or names != ["baseline", "memory", "cpu"]
+              then "has scenario \($e.id) with phases \(.phases | tojson | .[:160]); expected baseline, memory, cpu"
+              elif .phases[0].fault != null
+              then "has scenario \($e.id) whose phase baseline has fault \(.phases[0].fault | tojson | .[:40]); expected null"
+              else (.phases[1:][]
+                    | select(.fault != .name or (.target | oktarget | not) or (.intensity | type) != "string" or (.intensity | length) == 0)
+                    | "has scenario \($e.id) whose phase \(.name) has fault \(.fault | tojson | .[:40]), target \(.target | tojson | .[:80]), intensity \(.intensity | tojson | .[:40]); expected fault \(.name) on a service name, with an intensity")
+              end)
+           end),
+        ([$s[] | select(type == "object") | .id] | if length != (unique | length) then "lists an id more than once" else empty end),
+        ([$s[] | select(type == "object" and .default == true)] | length
+         | if . != 1 then "has \(.) default scenarios; expected exactly one" else empty end) ]
+    end
+end'
+
+# read_catalog PREFIX MIN: GET /api/v1/demo/scenarios (a read through
+# demo_api, so in full and gate it carries the edge secret and the client id)
+# into $WORK/catalog.json; dies unless CATALOG_JQ finds nothing wrong. Sets
+# DEFAULT_ID, OTHER_ID (the first scenario that is not the default, or "")
+# and CATALOG_IDS (every id in the catalog's order, space-separated).
+DEFAULT_ID=""
+OTHER_ID=""
+CATALOG_IDS=""
+read_catalog() {
+  local p="$1" min="$2" probs
+  demo_api GET /api/v1/demo/scenarios 20 ""
+  [ "$CODE" = 200 ] || die "${p}GET /api/v1/demo/scenarios answered $(answer); expected 200"
+  probs="$(jq -rs --argjson min "$min" "$CATALOG_JQ"' | .[:5] | join("; ")' "$WORK/resp" 2> /dev/null)" ||
+    die "${p}GET /api/v1/demo/scenarios returned a body that is not JSON"
+  [ -z "$probs" ] || die "${p}the scenario catalog from GET /api/v1/demo/scenarios $probs"
+  cp "$WORK/resp" "$WORK/catalog.json"
+  DEFAULT_ID="$(jq -r '.scenarios[] | select(.default == true) | .id' "$WORK/catalog.json")"
+  OTHER_ID="$(jq -r '[.scenarios[] | select(.default != true) | .id] | .[0] // ""' "$WORK/catalog.json")"
+  CATALOG_IDS="$(jq -r '[.scenarios[].id] | join(" ")' "$WORK/catalog.json")"
+}
+
+# check_run_scenario PREFIX CLIENT RUN_ID WANT WHY: GET /api/v1/demo/runs/RUN_ID
+# is 200 and the run's scenario is WANT; dies otherwise (WHY says where WANT
+# comes from).
+check_run_scenario() {
+  local p="$1" client="$2" id="$3" want="$4" why="$5" got
+  demo_api GET "/api/v1/demo/runs/$id" 20 ""
+  [ "$CODE" = 200 ] || die "${p}GET /api/v1/demo/runs/$id ($client's run) answered $(answer); expected 200"
+  got="$(jq -r 'if type == "object" and has("scenario")
+    then (.scenario | if type == "string" then . else tojson end | .[:120]) else "(no scenario field)" end' "$WORK/resp" 2> /dev/null || echo '?')"
+  [ "$got" = "$want" ] || die "${p}$client's run $id reads back as scenario '$got'; expected $want ($why)"
+  log "${p}$client's run $id reads back as scenario $want"
+}
+
+# --- a phase's measure, for messages ---------------------------------------------
+# JQ_RISE defines rise: a fault phase's measure as "+6.8 MiB over 70.7 MiB" or
+# "+0.162 cores over 0.021", or "-" without one.
+# shellcheck disable=SC2016
+JQ_RISE='
+def signed: if . >= 0 then "+\(.)" else "\(.)" end;
+def rise:
+  if (.measure | type) != "object" then "-"
+  elif (.measure.value | type) != "number" or (.measure.baseline | type) != "number"
+  then "\(.measure.metric // "?") \(.measure.value | tojson) over \(.measure.baseline | tojson)"
+  elif .measure.metric == "target_memory_bytes"
+  then "\((.measure.value - .measure.baseline) / 1048576 * 10 | round / 10 | signed) MiB over \(.measure.baseline / 1048576 * 10 | round / 10) MiB"
+  elif .measure.metric == "target_cpu_cores"
+  then "\((.measure.value - .measure.baseline) * 1000 | round / 1000 | signed) cores over \(.measure.baseline * 1000 | round / 1000)"
+  else "\(.measure.metric | tojson) \(.measure.value) over \(.measure.baseline)" end;
+'
+
+# --- full: the run's result (step 11) ------------------------------------------
 # shellcheck disable=SC2016
 CHECK_JQ='
 def ts:
@@ -842,49 +1061,65 @@ def ts:
 def req: if (.result | type) == "object" then .result.requests else null end;
 def phs: if (.phases | type) == "array" then [.phases[] | if type == "object" then . else {} end] else [] end;
 . as $r
+| ([$cat[0].scenarios[] | select(.id == $sc)] | .[0] // {phases: []}) as $e
 | [$frames[0][] | select(.event == "sample" and (.data | type) == "object" and .data.run_id == $id)] as $s
 | ([$s[] | select(.data.rps != null)] | length) as $rps
+| ([$s[] | select(.data.target_cpu_cores != null or .data.target_memory_bytes != null)] | length) as $tgt
 | (try ([(.ended_at | ts) - (.started_at | ts)] | .[0]) catch null) as $d
 | {duration_s: (if $d == null then null else ($d * 10 | round) / 10 end),
-   samples: ($s | length), samples_with_rps: $rps,
+   samples: ($s | length), samples_with_rps: $rps, samples_with_target: $tgt,
+   warnings: (if type != "object" then [] else
+     [phs[] | select((.name == "memory" or .name == "cpu") and has("fault_observed") and .fault_observed == null)
+      | "11. phase \(.name): fault_observed is null (manteion could not measure \(.target // "its target")); reported, not a failure"] end),
    failures: (
-     if type != "object" then ["9. the end event of run \($id) does not carry a Run"]
+     if type != "object" then ["11. the end event of run \($id) does not carry a Run"]
      else [
-       (if .run_id != $id then "9. the end event names run \(.run_id), not \($id)" else empty end),
+       (if .run_id != $id then "11. the end event names run \(.run_id), not \($id)" else empty end),
        (if .status != "completed"
-        then "9. run \($id) ended \(.status)" + (if .reason != null then " (reason \(.reason))" else "" end) + ", not completed"
-        elif .reason != null then "9. run \($id) completed with reason \(.reason | tojson); expected null"
+        then "11. run \($id) ended \(.status)" + (if .reason != null then " (reason \(.reason))" else "" end) + ", not completed"
+        elif .reason != null then "11. run \($id) completed with reason \(.reason | tojson); expected null"
         else empty end),
-       (if .position != null then "9. run \($id) ended with position \(.position | tojson); expected null" else empty end),
-       (if (phs | map(.name)) != ["plain", "catalog-latency-50ms", "plain-end"]
-        then "9. run \($id) has phases \(phs | map(.name | tojson) | join(", ") | if . == "" then "none" else . end); expected the preset: plain, catalog-latency-50ms, plain-end in that order"
+       (if .position != null then "11. run \($id) ended with position \(.position | tojson); expected null" else empty end),
+       (if .scenario != $sc
+        then "11. run \($id) ran scenario \(.scenario | tojson); expected the default, \($sc) (its POST had no body)"
         else empty end),
-       (phs[] | select(.status != "completed") | "9. phase \(.name) is \(.status | tojson); expected completed"),
-       (phs[] | select(.duration_s != 40) | "9. phase \(.name) has duration_s \(.duration_s | tojson); expected 40"),
+       (if (phs | map(.name)) != ["baseline", "memory", "cpu"]
+        then "11. run \($id) has phases \(phs | map(.name | tojson) | join(", ") | if . == "" then "none" else . end); expected baseline, memory, cpu in that order"
+        else empty end),
+       (phs[] | select(.status != "completed") | "11. phase \(.name) is \(.status | tojson); expected completed"),
+       (phs[] | select(.duration_s != 40) | "11. phase \(.name) has duration_s \(.duration_s | tojson); expected 40"),
        (phs[] | select((req | type) != "number" or req <= 0)
-        | "9. phase \(.name): result.requests is \(req // "missing"); expected more than 0"),
-       (if (phs | length) == 3 then
-          ((phs | .[1]) | select(.fault == null) | "9. the middle phase \(.name) has fault null; expected the fault it injects"),
-          ((phs | .[0], .[2]) | select(.fault != null) | "9. phase \(.name) has fault \(.fault | tojson); expected null")
+        | "11. phase \(.name): result.requests is \(req // "missing"); expected more than 0"),
+       (if (phs | map(.name)) == ["baseline", "memory", "cpu"] then
+          (phs[0] | select(.fault != null) | "11. phase baseline has fault \(.fault | tojson); expected null"),
+          (phs[1:][] | . as $p | ([$e.phases[] | select(.name == $p.name)] | .[0] // {}) as $c
+           | select($p.fault != $p.name or $p.target != $c.target or $p.intensity != $c.intensity)
+           | "11. phase \($p.name) has fault \($p.fault | tojson) on \($p.target | tojson) at intensity \($p.intensity | tojson); the catalog says \($p.name | tojson) on \($c.target | tojson) at \($c.intensity | tojson)"),
+          (phs[1:][] | select(has("fault_observed") | not) | "11. phase \(.name) has no fault_observed; expected true"),
+          (phs[1:][] | select(has("fault_observed") and .fault_observed != true and .fault_observed != null)
+           | "11. phase \(.name): fault_observed is \(.fault_observed | tojson); expected true (false: the rise of \(.target // "its target") over the baseline phase stayed under the threshold)")
         else empty end),
-       (if $d == null then "9. run \($id) has no usable started_at and ended_at (\(.started_at), \(.ended_at))"
-        elif $d <= 0 then "9. run \($id) ended_at \(.ended_at) is not later than started_at \(.started_at)"
-        elif $d > $max then "9. run \($id) took \(($d * 10 | round) / 10) s from started_at to ended_at, more than SMOKE_MAX_RUN_S=\($max)"
+       (if $d == null then "11. run \($id) has no usable started_at and ended_at (\(.started_at), \(.ended_at))"
+        elif $d <= 0 then "11. run \($id) ended_at \(.ended_at) is not later than started_at \(.started_at)"
+        elif $d > $max then "11. run \($id) took \(($d * 10 | round) / 10) s from started_at to ended_at, more than SMOKE_MAX_RUN_S=\($max)"
         else empty end),
        (if $rps < $min
-        then "9. the stream carried \($rps) sample events with a non-null rps (of \($s | length) samples); expected at least \($min)"
+        then "11. the stream carried \($rps) sample events with a non-null rps (of \($s | length) samples); expected at least \($min)"
         else empty end)
      ] end)}'
 
 print_table() {
   {
-    printf '%-22s %-10s %9s %11s %9s %9s %9s\n' phase status requests http_errors p50_ms p95_ms p99_ms
-    jq -r 'if type == "object" and (.phases | type) == "array" then .phases[] else empty end
+    printf '%-9s %-10s %9s %11s %9s %9s %9s %-8s %s\n' phase status requests http_errors p50_ms p95_ms p99_ms observed measure
+    jq -r "$JQ_RISE"' if type == "object" and (.phases | type) == "array" then .phases[] else empty end
+      | (if type == "object" then . else {} end)
       | (if (.result | type) == "object" then .result else {} end) as $x
-      | [.name, .status, ($x.requests // "-"), ($x.http_errors // "-"), ($x.p50_ms // "-"),
-         ($x.p95_ms // "-"), ($x.p99_ms // "-")] | map(tostring) | @tsv' "$WORK/end.json" 2> /dev/null |
-      while IFS="$(printf '\t')" read -r n s rq he p50 p95 p99; do
-        printf '%-22s %-10s %9s %11s %9s %9s %9s\n' "$n" "$s" "$rq" "$he" "$p50" "$p95" "$p99"
+      | [(.name // "?"), (.status // "?"), ($x.requests // "-"), ($x.http_errors // "-"), ($x.p50_ms // "-"),
+         ($x.p95_ms // "-"), ($x.p99_ms // "-"),
+         (if .fault == null then "-" elif has("fault_observed") then .fault_observed else "missing" end),
+         rise] | map(tostring) | @tsv' "$WORK/end.json" 2> /dev/null |
+      while IFS="$(printf '\t')" read -r n s rq he p50 p95 p99 ob me; do
+        printf '%-9s %-10s %9s %11s %9s %9s %9s %-8s %s\n' "$n" "$s" "$rq" "$he" "$p50" "$p95" "$p99" "$ob" "$me"
       done
   } || true
 }
@@ -893,31 +1128,51 @@ fail() {
   printf '%s\n' "$*" >> "$WORK/failures"
   log "FAIL $*"
 }
+warn() {
+  printf '%s\n' "$*" >> "$WORK/warnings"
+  log "warning: $*"
+}
 
 write_summary() {
   local verdict=fail
   case "$1" in 0) verdict=pass ;; 129 | 130 | 143) verdict=interrupted ;; esac
   [ -s "$WORK/end.json" ] || echo null > "$WORK/end.json"
   [ -s "$WORK/check.json" ] || echo '{}' > "$WORK/check.json"
-  touch "$WORK/failures" "$WORK/others.jsonl"
+  touch "$WORK/failures" "$WORK/warnings" "$WORK/others.jsonl"
   jq -n --arg verdict "$verdict" --arg enq "$ENQUEUED" --arg rules "$RULES_N" \
-    --rawfile failures "$WORK/failures" --slurpfile end "$WORK/end.json" \
+    --rawfile failures "$WORK/failures" --rawfile warnings "$WORK/warnings" --slurpfile end "$WORK/end.json" \
     --slurpfile check "$WORK/check.json" --slurpfile others "$WORK/others.jsonl" '
     {verdict: $verdict,
      failures: ($failures | split("\n") | map(select(length > 0))),
+     warnings: ($warnings | split("\n") | map(select(length > 0))),
      runs: ($enq | split(" ") | map(select(length > 0) | capture("^(?<client>[^=]+)=(?<run_id>.*)$"))),
      run: $end[0],
      duration_s: $check[0].duration_s,
-     samples: {total: $check[0].samples, with_rps: $check[0].samples_with_rps},
+     samples: {total: $check[0].samples, with_rps: $check[0].samples_with_rps,
+               with_target: $check[0].samples_with_target},
      other_runs: $others,
      enabled_demo_rules: (if $rules == "" then null else ($rules | tonumber) end)}' > "$OUT"
   log "summary written to $OUT"
 }
 
 # --- modes ------------------------------------------------------------------------
+# fill_one CLIENT BODY_FILE WANT WHY: step 9's POST as CLIENT with BODY_FILE is
+# 201 and the run reads back as scenario WANT.
+fill_one() {
+  local client="$1" body="$2" want="$3" why="$4"
+  post_run "$client" "$body"
+  case "$CODE" in
+    201) check_201 "9. " "$client" ;;
+    *) die "9. POST /api/v1/demo/runs as $client with body $(jq -c . "$body" 2> /dev/null) answered $(answer); expected 201" ;;
+  esac
+  log "9. $client: 201, run $POSTED_ID, status queued, position $POSTED_POS"
+  check_run_scenario "9. " "$client" "$POSTED_ID" "$want" "$why"
+}
+
 do_full() {
-  local a st q line last_line="" deadline r client id
+  local a st q line last_line="" deadline r client id u
   : > "$WORK/failures"
+  : > "$WORK/warnings"
 
   # 1. health
   wait_reachable demo /api/v1/demo/health
@@ -973,89 +1228,107 @@ do_full() {
   [ "$CODE" = 200 ] || die "4. the operator API's GET /readyz (port 8080) answered $(answer); expected 200"
   log "4. operator /readyz: 200"
 
-  # 5. first enqueue
+  # 5. the scenario catalog
+  read_catalog "5. " 4
+  log "5. GET /api/v1/demo/scenarios: $(jq -r '[.scenarios[] | .id + (if .default then " (default)" else "" end)] | join(", ")' "$WORK/catalog.json")"
+
+  # 6. a made-up scenario id is refused (and, being refused, queues nothing)
+  while :; do
+    u="smoke-no-such-scenario-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+    case " $CATALOG_IDS " in *" $u "*) ;; *) break ;; esac
+  done
+  jq -cn --arg s "$u" '{scenario: $s}' > "$WORK/body-unknown.json"
+  post_run smoke-bad-scenario "$WORK/body-unknown.json"
+  case "$CODE:$(err_code)" in
+    400:bad_request) ;;
+    201:*) die "6. a POST naming the made-up scenario $u was accepted (201, run ${POSTED_ID:-?}); expected 400 bad_request" ;;
+    *) die "6. a POST naming the made-up scenario $u answered $(answer); expected 400 bad_request" ;;
+  esac
+  log "6. a POST naming the made-up scenario $u: 400 bad_request"
+
+  # 7. first enqueue, with no body: the default scenario
   post_run smoke-a
   case "$CODE" in
-    201) check_201 "5. " smoke-a ;;
+    201) check_201 "7. " smoke-a ;;
     429)
       r=""
       [ "$(err_code)" = rate_limited ] && r="; each client may enqueue once per 5 minutes, so wait before running full again"
       [ "$(err_code)" = queue_full ] && r="; the queue was full before the smoke started (see GET /api/v1/demo/state)"
-      die "5. POST /api/v1/demo/runs as smoke-a answered $(answer); expected 201$r" ;;
-    403) die "5. POST /api/v1/demo/runs as smoke-a answered $(answer); expected 201: manteion refused the edge secret from Secret $NS/$EDGE_SECRET_NAME" ;;
-    *) die "5. POST /api/v1/demo/runs as smoke-a answered $(answer); expected 201" ;;
+      die "7. POST /api/v1/demo/runs as smoke-a answered $(answer); expected 201$r" ;;
+    403) die "7. POST /api/v1/demo/runs as smoke-a answered $(answer); expected 201: manteion refused the edge secret from Secret $NS/$EDGE_SECRET_NAME" ;;
+    *) die "7. POST /api/v1/demo/runs as smoke-a answered $(answer); expected 201" ;;
   esac
   a="$POSTED_ID"
   [ "$POSTED_POS" = 0 ] ||
-    die "5. the queue was not empty when the smoke started: smoke-a's run $a is at position $POSTED_POS, not 0. Wait until GET /api/v1/demo/state shows an empty queue (runs end within a few minutes) and smoke-a's five-minute enqueue limit has passed, then run full again"
-  log "5. smoke-a: 201, run $a, status queued, position 0"
+    die "7. the queue was not empty when the smoke started: smoke-a's run $a is at position $POSTED_POS, not 0. Wait until GET /api/v1/demo/state shows an empty queue (runs end within a few minutes) and smoke-a's five-minute enqueue limit has passed, then run full again"
+  log "7. smoke-a: 201, run $a, status queued, position 0"
   start_stream "$a"
+  check_run_scenario "7. " smoke-a "$a" "$DEFAULT_ID" "the default: its POST had no body"
 
-  # 6. a second enqueue by the same client
+  # 8. a second enqueue by the same client
   post_run smoke-a
   case "$CODE:$(err_code)" in
     429:client_has_run | 429:rate_limited)
-      check_retry_after "6. the second POST as smoke-a"
-      log "6. smoke-a again: $(answer)" ;;
-    201:*) die "6. a second POST as smoke-a was accepted (201, run ${POSTED_ID:-?}); expected 429 client_has_run or rate_limited" ;;
-    *) die "6. a second POST as smoke-a answered $(answer); expected 429 client_has_run or rate_limited" ;;
+      check_retry_after "8. the second POST as smoke-a"
+      log "8. smoke-a again: $(answer)" ;;
+    201:*) die "8. a second POST as smoke-a was accepted (201, run ${POSTED_ID:-?}); expected 429 client_has_run or rate_limited" ;;
+    *) die "8. a second POST as smoke-a answered $(answer); expected 429 client_has_run or rate_limited" ;;
   esac
 
-  # 7. fill the queue, then one more
+  # 9. fill the queue (smoke-b names a scenario, smoke-c sends {}), then one more
   if [ "$SMOKE_FILL_QUEUE" = 1 ]; then
-    for client in smoke-b smoke-c; do
-      post_run "$client"
-      case "$CODE" in
-        201) check_201 "7. " "$client" ;;
-        *) die "7. POST /api/v1/demo/runs as $client answered $(answer); expected 201" ;;
-      esac
-      log "7. $client: 201, run $POSTED_ID, status queued, position $POSTED_POS"
-    done
+    jq -cn --arg s "$OTHER_ID" '{scenario: $s}' > "$WORK/body-other.json"
+    printf '{}' > "$WORK/body-empty.json"
+    fill_one smoke-b "$WORK/body-other.json" "$OTHER_ID" "the scenario its POST named"
+    fill_one smoke-c "$WORK/body-empty.json" "$DEFAULT_ID" "the default: its POST's body was {}"
     post_run smoke-d
     case "$CODE:$(err_code)" in
       429:queue_full)
-        check_retry_after "7. the fourth POST (smoke-d)"
-        log "7. smoke-d: $(answer)" ;;
-      201:*) die "7. a fourth POST (smoke-d) was accepted with three runs queued (201, run ${POSTED_ID:-?}); expected 429 queue_full" ;;
-      *) die "7. a fourth POST (smoke-d) answered $(answer); expected 429 queue_full" ;;
+        check_retry_after "9. the fourth POST (smoke-d)"
+        log "9. smoke-d: $(answer)" ;;
+      201:*) die "9. a fourth POST (smoke-d) was accepted with three runs queued (201, run ${POSTED_ID:-?}); expected 429 queue_full" ;;
+      *) die "9. a fourth POST (smoke-d) answered $(answer); expected 429 queue_full" ;;
     esac
   else
-    log "7. skipped (SMOKE_FILL_QUEUE=0)"
+    log "9. skipped (SMOKE_FILL_QUEUE=0): the queue limits and a POST naming a scenario are not checked"
   fi
 
-  # 8. smoke-a's events to the end
-  follow_stream "$a"
+  # 10. smoke-a's events to the end
+  follow_stream "$a" "10. " || die "$STREAM_FAIL"
 
-  # 9. the run's result
-  if jq --arg id "$a" --argjson max "$SMOKE_MAX_RUN_S" --argjson min "$MIN_SAMPLES" \
-    --slurpfile frames "$WORK/frames.json" "$CHECK_JQ" "$WORK/end.json" > "$WORK/check.json" 2> "$WORK/check.err"; then
+  # 11. the run's result
+  if jq --arg id "$a" --arg sc "$DEFAULT_ID" --argjson max "$SMOKE_MAX_RUN_S" --argjson min "$MIN_SAMPLES" \
+    --slurpfile frames "$WORK/frames.json" --slurpfile cat "$WORK/catalog.json" \
+    "$CHECK_JQ" "$WORK/end.json" > "$WORK/check.json" 2> "$WORK/check.err"; then
     jq -r '.failures[]' "$WORK/check.json" > "$WORK/check.failures"
     while IFS= read -r line; do fail "$line"; done < "$WORK/check.failures"
-    log "9. run $a: $(jq -r '.status // "?"' "$WORK/end.json" 2> /dev/null), $(jq -r '"\(.duration_s // "?") s from start to end, \(.samples) sample events, \(.samples_with_rps) with a non-null rps"' "$WORK/check.json")"
+    jq -r '.warnings[]' "$WORK/check.json" > "$WORK/check.warnings"
+    while IFS= read -r line; do warn "$line"; done < "$WORK/check.warnings"
+    log "11. run $a: $(jq -r '"\(.status // "?"), scenario \(.scenario // "?")"' "$WORK/end.json" 2> /dev/null), $(jq -r '"\(.duration_s // "?") s from start to end, \(.samples) sample events, \(.samples_with_rps) with a non-null rps, \(.samples_with_target) with a target series"' "$WORK/check.json")"
   else
     echo '{}' > "$WORK/check.json"
-    fail "9. could not evaluate the end event of run $a: $(snippet "$WORK/check.err")"
+    fail "11. could not evaluate the end event of run $a: $(snippet "$WORK/check.err")"
   fi
   print_table
 
-  # 10. the run as GET /runs/{id} returns it
+  # 12. the run as GET /runs/{id} returns it
   demo_api GET "/api/v1/demo/runs/$a" 20 ""
   st="$(jq -r 'if type == "object" then (.status | tostring) else "" end' "$WORK/resp" 2> /dev/null || true)"
   r="$(jq -r '.status | tostring' "$WORK/end.json" 2> /dev/null || true)"
   if [ "$CODE" != 200 ]; then
-    fail "10. GET /api/v1/demo/runs/$a answered $(answer); expected 200"
+    fail "12. GET /api/v1/demo/runs/$a answered $(answer); expected 200"
   elif [ "$st" != "$r" ]; then
-    fail "10. GET /api/v1/demo/runs/$a says status '$st', the end event said '$r'"
+    fail "12. GET /api/v1/demo/runs/$a says status '$st', the end event said '$r'"
   else
-    log "10. GET /api/v1/demo/runs/$a: 200, $st"
+    log "12. GET /api/v1/demo/runs/$a: 200, $st"
   fi
 
-  # 11. the queue drains: queue empty and nothing running, on two polls in a
+  # 13. the queue drains: queue empty and nothing running, on two polls in a
   # row (one poll could fall between a run leaving the queue and its teardown).
   # A non-empty queue with running null (position 0 not picked up yet) is
   # valid and is not drained; running is never assumed set when the queue is
   # not empty.
-  log "11. waiting up to ${SMOKE_QUEUE_TIMEOUT_S}s for the queue to drain"
+  log "13. waiting up to ${SMOKE_QUEUE_TIMEOUT_S}s for the queue to drain"
   deadline=$((SECONDS + SMOKE_QUEUE_TIMEOUT_S))
   drained=0
   while :; do
@@ -1072,29 +1345,29 @@ do_full() {
            elif (.queue | length) > 0 then "; nothing running yet (position 0 not picked up)"
            else "; nothing running" end)' \
         "$WORK/resp" 2> /dev/null || true)"
-      if [ -n "$line" ] && [ "$line" != "$last_line" ]; then log "11. $line"; last_line="$line"; fi
-      [ -n "$q" ] || log "11. GET /api/v1/demo/state has no queue array"
+      if [ -n "$line" ] && [ "$line" != "$last_line" ]; then log "13. $line"; last_line="$line"; fi
+      [ -n "$q" ] || log "13. GET /api/v1/demo/state has no queue array"
     else
-      log "11. GET /api/v1/demo/state: $(answer)"
+      log "13. GET /api/v1/demo/state: $(answer)"
     fi
     if [ "$q" = drained ]; then drained=$((drained + 1)); else drained=0; fi
     [ "$drained" -lt 2 ] || break
     if [ "$SECONDS" -ge "$deadline" ]; then
-      fail "11. the queue had not drained (empty queue and nothing running on two polls in a row) after ${SMOKE_QUEUE_TIMEOUT_S}s (${last_line:-no readable state})"
+      fail "13. the queue had not drained (empty queue and nothing running on two polls in a row) after ${SMOKE_QUEUE_TIMEOUT_S}s (${last_line:-no readable state})"
       break
     fi
     nap "$SMOKE_POLL_S"
   done
-  [ "$drained" -lt 2 ] || log "11. drained: empty queue and nothing running on two polls in a row"
+  [ "$drained" -lt 2 ] || log "13. drained: empty queue and nothing running on two polls in a row"
 
-  # 12. recent lists the run
+  # 14. recent lists the run
   demo_api GET /api/v1/demo/runs/recent 20 ""
   if [ "$CODE" != 200 ]; then
-    fail "12. GET /api/v1/demo/runs/recent answered $(answer); expected 200"
+    fail "14. GET /api/v1/demo/runs/recent answered $(answer); expected 200"
   elif jq -e --arg id "$a" '(.runs | type) == "array" and any(.runs[]; .run_id == $id)' "$WORK/resp" > /dev/null 2>&1; then
-    log "12. GET /api/v1/demo/runs/recent lists run $a"
+    log "14. GET /api/v1/demo/runs/recent lists run $a"
   else
-    fail "12. GET /api/v1/demo/runs/recent does not list run $a: $(snippet "$WORK/resp")"
+    fail "14. GET /api/v1/demo/runs/recent does not list run $a: $(snippet "$WORK/resp")"
   fi
 
   # The other runs this smoke queued, for the record (not a check).
@@ -1105,23 +1378,26 @@ do_full() {
     [ "$id" != "$a" ] && valid_id "$id" || continue
     demo_api GET "/api/v1/demo/runs/$id" 20 ""
     if [ "$CODE" = 200 ]; then
-      jq -c --arg c "$client" '{client: $c, run_id, status, reason}' "$WORK/resp" >> "$WORK/others.jsonl" 2> /dev/null || true
-      log "$client's run $id: $(jq -r '.status + (if .reason != null then " (\(.reason))" else "" end)' "$WORK/resp" 2> /dev/null || echo '?')"
+      jq -c --arg c "$client" '{client: $c, run_id, status, reason, scenario,
+        fault_observed: ([.phases[]? | select(type == "object" and .fault != null) | {key: (.name | tostring), value: .fault_observed}] | from_entries)}' \
+        "$WORK/resp" >> "$WORK/others.jsonl" 2> /dev/null || true
+      log "$client's run $id: $(jq -r '"scenario \(.scenario // "?"), \(.status)" + (if .reason != null then " (\(.reason))" else "" end)
+        + "; fault_observed " + ([.phases[]? | select(type == "object" and .fault != null) | "\(.name) \(.fault_observed)"] | join(", "))' "$WORK/resp" 2> /dev/null || echo '?')"
     else
       log "$client's run $id: GET answered $(answer)"
     fi
   done
 
-  # 13. no demo rule left enabled
+  # 15. no demo rule left enabled
   if read_rules; then
     echo "enabled_demo_rules=$RULES_N"
     if [ "$RULES_N" = 0 ]; then
-      log "13. no demo-run-* rule is enabled"
+      log "15. no demo-run-* rule is enabled"
     else
-      fail "13. $RULES_N demo-run-* rule(s) still enabled: $RULES_NAMES"
+      fail "15. $RULES_N demo-run-* rule(s) still enabled: $RULES_NAMES"
     fi
   else
-    fail "13. $RULES_ERR"
+    fail "15. $RULES_ERR"
   fi
 
   if [ -s "$WORK/failures" ]; then
@@ -1129,7 +1405,313 @@ do_full() {
     while IFS= read -r line; do log "  $line"; done < "$WORK/failures"
     exit 1
   fi
-  log "PASS: run $a completed its three phases in $(jq -r '.duration_s' "$WORK/check.json") s with $(jq -r '.samples_with_rps' "$WORK/check.json") samples; the queue limits held, the operator API stayed off the demo port and no demo rule is enabled"
+  log "PASS: run $a (the default scenario, $DEFAULT_ID) completed its three phases in $(jq -r '.duration_s' "$WORK/check.json") s with $(jq -r '.samples_with_rps' "$WORK/check.json") samples, fault_observed $(jq -r '[.phases[] | select(.fault != null) | "\(.name) \(.fault_observed)"] | join(", ")' "$WORK/end.json" 2> /dev/null || echo '?'); the catalog, the scenario choice and the queue limits held, the operator API stayed off the demo port and no demo rule is enabled$([ ! -s "$WORK/warnings" ] || printf ' (%s warning(s) above)' "$(wc -l < "$WORK/warnings" | tr -d ' ')")"
+}
+
+# --- gate ---------------------------------------------------------------------------
+# PODS_REMOTE: the one remote command of gate's pod read. Fixed text: nothing
+# from a server, the catalog or the command line reaches it. Read-only, and it
+# reads Pods and pod metrics only, never a Secret. It prints, per pod, its
+# name and UID and per container " NAME=RESTARTS=REASON=FINISHED_AT" (the last
+# termination's reason and time; kubectl prints a missing field as nothing),
+# then the line @@top and, best effort, kubectl top pod (nothing when the
+# metrics are unavailable). It exits 3 when the pod list fails.
+PODS_REMOTE="kubectl -n $NS get pods --request-timeout=20s -o 'jsonpath={range .items[*]}{.metadata.name}{\" \"}{.metadata.uid}{range .status.containerStatuses[*]}{\" \"}{.name}{\"=\"}{.restartCount}{\"=\"}{.lastState.terminated.reason}{\"=\"}{.lastState.terminated.finishedAt}{end}{\"\\n\"}{end}' || exit 3; echo @@top; kubectl -n $NS top pod --no-headers --request-timeout=20s 2> /dev/null; exit 0"
+
+# LAB_JQ (jq -Rs): a pod read's text as {pods: [{name, uid, containers:
+# [{name, restarts, reason, finished}]}], top: {POD: MEMORY}}, or {error}.
+# shellcheck disable=SC2016
+LAB_JQ='
+def okname: test("^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$");
+[splits("\n") | sub("\r$"; "")] as $l
+| ($l | index("@@top")) as $i
+| if $i == null then {error: "it printed no @@top line"}
+  else ($l[:$i] | map(select(length > 0) | split(" "))) as $pl
+  | ([$pl[] | select(length < 2 or (.[0] | okname | not) or (.[1] | test("^[0-9a-f-]{8,64}$") | not)
+       or any(.[2:][]; split("=") | length != 4 or (.[0] | length) == 0 or (.[1] | test("^[0-9]+$") | not)))]
+     | length) as $bad
+  | if ($pl | length) == 0 then {error: "it listed no pod"}
+    elif $bad > 0 then {error: "\($bad) of its \($pl | length) pod lines are not NAME UID CONTAINER=RESTARTS=REASON=FINISHED_AT"}
+    else {pods: [$pl[] | {name: .[0], uid: .[1],
+                          containers: [.[2:][] | split("=")
+                                       | {name: .[0], restarts: (.[1] | tonumber), reason: .[2], finished: .[3]}]}],
+          top: ([$l[$i + 1:][] | [splits(" +")] | map(select(length > 0))
+                 | select(length >= 3 and (.[0] | okname)) | {key: .[0], value: .[2]}] | from_entries)}
+    end
+  end'
+
+# read_lab FILE: one pod read over ssh (one connection), parsed by LAB_JQ into
+# FILE. Returns 1 with LAB_ERR set when ssh, kubectl or the parse fails.
+LAB_ERR=""
+read_lab() {
+  local f="$1" e
+  LAB_ERR=""
+  # shellcheck disable=SC2086 # SSH_ONCE is a list of options
+  if ! run_bg "$WORK/lab.raw" "$WORK/lab.err" ssh $SSH_ONCE -- "$LAB_SSH" "$PODS_REMOTE"; then
+    LAB_ERR="could not read the pods of namespace $NS over ssh: $(snippet "$WORK/lab.err")"
+    return 1
+  fi
+  if ! jq -Rs "$LAB_JQ" "$WORK/lab.raw" > "$f" 2> /dev/null; then
+    LAB_ERR="the pod read over ssh printed text that could not be parsed"
+    return 1
+  fi
+  e="$(jq -r '.error // empty' "$f" 2> /dev/null || echo unreadable)"
+  if [ -n "$e" ]; then
+    LAB_ERR="the pod read over ssh is not usable: $e"
+    return 1
+  fi
+}
+
+# COMPARE_JQ ($b, $a: the reads before and after a run): {restarts, oom_kills,
+# notes}. A pod of $b whose name and UID are not both in $a is gone (replaced,
+# recreated or removed): one restart. A container whose restart count rose
+# adds the rise (a pod new in $a adds all its restarts). An OOM kill is a last
+# termination reason OOMKilled that $b did not have for that pod and
+# container with the same time.
+# shellcheck disable=SC2016
+COMPARE_JQ='
+def key: .name + " " + .uid;
+($b[0].pods | map({key: key, value: .}) | from_entries) as $B
+| ($a[0].pods | map({key: key, value: .}) | from_entries) as $A
+| [$b[0].pods[] | select($A[key] == null) | "pod \(.name) (UID \(.uid[0:8])...) is gone: replaced, recreated or removed"] as $gone
+| [$a[0].pods[] | . as $p | $B[key] as $old
+   | .containers[] | . as $c
+   | (if $old == null then null else ([$old.containers[] | select(.name == $c.name)] | .[0]) end) as $oc
+   | {pod: $p.name, new: ($old == null), container: $c.name, reason: $c.reason,
+      rise: ($c.restarts - (if $oc == null then 0 else $oc.restarts end)),
+      oom: ($c.reason == "OOMKilled" and ($oc == null or $oc.reason != "OOMKilled" or $oc.finished != $c.finished))}] as $cs
+| {restarts: (($gone | length) + ([$cs[] | select(.rise > 0) | .rise] | add // 0)),
+   oom_kills: ([$cs[] | select(.oom)] | length),
+   notes: ($gone
+     + [$cs[] | select(.rise > 0)
+        | "container \(.container) of \(if .new then "new " else "" end)pod \(.pod) restarted \(.rise) time(s)"
+          + (if .reason != "" then ", last reason \(.reason)" else "" end)]
+     + [$cs[] | select(.oom) | "container \(.container) of pod \(.pod) was OOM-killed (a new last termination reason OOMKilled)"])}'
+
+# TOPS_JQ ($t: the scenario's target services, space-separated): kubectl
+# top's memory of each target's pods in a read, {SERVICE: "76Mi" | null}; a pod
+# counts for SERVICE when its name starts with SERVICE-.
+# shellcheck disable=SC2016
+TOPS_JQ='.top as $top
+| [($t | split(" ") | map(select(length > 0)))[] as $s
+   | {key: $s, value: ([$top | to_entries[] | select(.key | startswith($s + "-")) | .value]
+                       | if length == 0 then null else join("+") end)}] | from_entries'
+
+# GATE_EVAL_JQ ($sc, $cat): a gate run's end Run as {completed, status, memory,
+# cpu, memory_rise, cpu_rise, problems}. completed: it ended completed as the
+# scenario it asked for (its id; phases baseline, memory, cpu, all completed,
+# the fault phases on the catalog's target and intensity).
+# memory and cpu: that phase's fault_observed as "true", "false", "null" or
+# "missing". problems: why it did not complete, and a false or missing
+# fault_observed.
+# shellcheck disable=SC2016
+GATE_EVAL_JQ="$JQ_RISE"'
+def phs: if (.phases | type) == "array" then [.phases[] | if type == "object" then . else {} end] else [] end;
+def ph($n): [phs[] | select(.name == $n)] | .[0];
+def obs($n): ph($n) as $p
+  | if $p == null or ($p | has("fault_observed") | not) then "missing"
+    elif $p.fault_observed == true then "true" elif $p.fault_observed == false then "false"
+    elif $p.fault_observed == null then "null" else "invalid" end;
+if type != "object" then
+  {completed: false, status: "?", memory: "missing", cpu: "missing", memory_rise: "-", cpu_rise: "-",
+   problems: ["its end event does not carry a Run"]}
+else
+  ([$cat[0].scenarios[] | select(.id == $sc)] | .[0] // {phases: []}) as $e
+  | {status: (.status | tostring), memory: obs("memory"), cpu: obs("cpu"),
+   memory_rise: (ph("memory") // {} | rise), cpu_rise: (ph("cpu") // {} | rise),
+   problems: [
+     (if .status != "completed" then "ended \(.status)" + (if .reason != null then " (reason \(.reason))" else "" end) else empty end),
+     (if .scenario != $sc then "ran scenario \(.scenario | tojson | .[:120]), not \($sc)" else empty end),
+     (if (phs | map(.name)) != ["baseline", "memory", "cpu"]
+      then "has phases \(phs | map(.name | tojson) | join(", ") | .[:160]); expected baseline, memory, cpu"
+      else (phs[1:][] | . as $p | ([$e.phases[] | select(.name == $p.name)] | .[0] // {}) as $c
+            | select($p.fault != $p.name or $p.target != $c.target or $p.intensity != $c.intensity)
+            | "phase \($p.name) has fault \($p.fault | tojson) on \($p.target | tojson) at intensity \($p.intensity | tojson); the catalog says \($p.name | tojson) on \($c.target | tojson) at \($c.intensity | tojson)")
+      end),
+     (phs[] | select(.status != "completed") | "phase \(.name) is \(.status | tojson)")]}
+  | .completed = ((.problems | length) == 0)
+  | .problems += [("memory", "cpu") as $k | .[$k] as $o
+      | if $o == "false" then "phase \($k): fault_observed false (the rise of its target over the baseline phase stayed under the threshold)"
+        elif $o == "missing" or $o == "invalid" then "phase \($k): fault_observed is \($o); expected true, false or null"
+        else empty end]
+end'
+
+# GATE_SUM_JQ: one entry per scenario gate chose ($ids, in order) from the run
+# records ($runs), with the targets from the catalog ($cat).
+# shellcheck disable=SC2016
+GATE_SUM_JQ='
+def cnt($r; $k): {"true": ([$r[] | select(.[$k] == "true")] | length),
+                  "false": ([$r[] | select(.[$k] == "false")] | length),
+                  "null": ([$r[] | select(.[$k] == "null")] | length)};
+[ ($ids | split(" ") | map(select(length > 0)))[] as $id
+  | [$runs[] | select(.scenario == $id)] as $r
+  | ([$cat[0].scenarios[] | select(.id == $id) | .phases[] | .target | select(type == "string")] | unique) as $ts
+  | {id: $id, runs: ($r | length), completed: ([$r[] | select(.completed == true)] | length),
+     fault_observed: {memory: cnt($r; "memory"), cpu: cnt($r; "cpu")},
+     restarts: ([$r[] | .restarts // 0] | add // 0), oom_kills: ([$r[] | .oom_kills // 0] | add // 0),
+     target_memory: ([$ts[] as $t
+       | {key: $t, value: {before: (if ($r | length) > 0 then $r[0].top_before[$t] else null end),
+                           after: (if ($r | length) > 0 then $r[-1].top_after[$t] else null end)}}] | from_entries),
+     run_ids: [$r[] | .run_id | select(. != null)]} ]'
+# shellcheck disable=SC2016
+GATE_LINES_JQ='.[] | "scenario=\(.id) runs=\(.runs) completed=\(.completed)"
+  + " memory_observed=\(.fault_observed.memory | "\(.["true"])/\(.["false"])/\(.["null"])")"
+  + " cpu_observed=\(.fault_observed.cpu | "\(.["true"])/\(.["false"])/\(.["null"])")"
+  + " restarts=\(.restarts) oom_kills=\(.oom_kills)"
+  + " target_memory=\(.target_memory | to_entries
+      | map("\(.key):\(.value.before // "n/a")->\(.value.after // "n/a")") | join(",") | if . == "" then "n/a" else . end)"'
+
+GATE_IDS=""
+# gate_summary RC: the scenario lines on stdout, the verdict on stderr, and
+# --out. Runs from cleanup on every exit once gate has started.
+gate_summary() {
+  local verdict=fail made planned nulls line
+  case "$1" in 0) verdict=pass ;; 129 | 130 | 143) verdict=interrupted ;; esac
+  touch "$WORK/gate-runs.jsonl" "$WORK/failures"
+  jq -n --slurpfile runs "$WORK/gate-runs.jsonl" --slurpfile cat "$WORK/catalog.json" --arg ids "$GATE_IDS" \
+    "$GATE_SUM_JQ" > "$WORK/gate-sum.json" || return 1
+  jq -r "$GATE_LINES_JQ" "$WORK/gate-sum.json" || return 1
+  made="$(jq -s length "$WORK/gate-runs.jsonl")"
+  # shellcheck disable=SC2086 # the ids, validated by read_catalog, as words
+  set -- $GATE_IDS
+  planned=$(($# * GATE_REPEAT))
+  nulls="$(jq '[.[] | .fault_observed[] | .["null"]] | add // 0' "$WORK/gate-sum.json")"
+  if [ "$verdict" = pass ]; then
+    log "gate PASS: $made run(s) of $# scenario(s), each completed as asked, fault_observed never false$([ "$nulls" = 0 ] || printf ' (null %s time(s): reported, not a failure)' "$nulls"), no pod restarted or was OOM-killed"
+  else
+    [ "$made" -ge "$planned" ] || log "gate: $made of the $planned planned run(s) were made"
+    if [ -s "$WORK/failures" ]; then
+      log "gate FAIL: $(wc -l < "$WORK/failures" | tr -d ' ') problem(s):"
+      while IFS= read -r line; do log "  $line"; done < "$WORK/failures"
+    else
+      log "gate $verdict"
+    fi
+  fi
+  if [ -n "$OUT" ]; then
+    jq -n --arg verdict "$verdict" --argjson repeat "$GATE_REPEAT" --slurpfile sum "$WORK/gate-sum.json" \
+      --rawfile failures "$WORK/failures" '{verdict: $verdict, repeat: $repeat, scenarios: $sum[0],
+        failures: ($failures | split("\n") | map(select(length > 0)))}' > "$OUT" || return 1
+    log "summary written to $OUT"
+  fi
+}
+
+# gate_post CLIENT BODY_FILE: post_run, waiting out each 429 for its
+# Retry-After and then sending the same POST again, for at most
+# SMOKE_QUEUE_TIMEOUT_S in all. A 429 is an answer, so nothing was queued and
+# repeating the POST is safe; a POST without an answer is never repeated.
+# Leaves the last answer in CODE.
+gate_post() {
+  local client="$1" body="$2" deadline=$((SECONDS + SMOKE_QUEUE_TIMEOUT_S)) w
+  while :; do
+    post_run "$client" "$body"
+    [ "$CODE" = 429 ] || return 0
+    w="$(retry_after)"
+    case "$w" in
+      '' | 0* | *[!0-9]*)
+        log "warning: $client: $(answer) with Retry-After '${w:-absent}', not a positive whole number of seconds; waiting 30 s"
+        w=30 ;;
+    esac
+    [ "${#w}" -le 5 ] || w=99999
+    if [ $((SECONDS + w)) -gt "$deadline" ]; then
+      log "gate: $client: $(answer); waiting $w s more would pass SMOKE_QUEUE_TIMEOUT_S=${SMOKE_QUEUE_TIMEOUT_S}s"
+      return 0
+    fi
+    log "gate: $client: $(answer); waiting $w s as Retry-After asks, then the same POST again"
+    nap "$w"
+  done
+}
+
+# gate_run SCENARIO N: one run of SCENARIO as a new client: POST, follow its
+# stream to the end, read the pods again and compare, record.
+gate_run() {
+  local scen="$1" n="$2" client tag tgt id="" line
+  client="gate-$scen-$n-$GATE_SUFFIX"
+  tag="$scen run $n"
+  READ_CLIENT="$client"
+  tgt="$(jq -r --arg s "$scen" '[.scenarios[] | select(.id == $s) | .phases[] | .target | select(type == "string")]
+    | unique | join(" ")' "$WORK/catalog.json")"
+  jq --arg t "$tgt" "$TOPS_JQ" "$WORK/lab-before.json" > "$WORK/top-before.json"
+  cp "$WORK/top-before.json" "$WORK/top-after.json"
+  echo '{"completed": false, "status": "not run", "memory": "unknown", "cpu": "unknown", "memory_rise": "-", "cpu_rise": "-", "problems": []}' > "$WORK/eval.json"
+  echo '{"restarts": 0, "oom_kills": 0, "notes": []}' > "$WORK/cmp.json"
+  rm -f "$WORK/end.json"
+  jq -cn --arg s "$scen" '{scenario: $s}' > "$WORK/body.json"
+  log "gate: $scen run $n of $GATE_REPEAT, as client $client"
+  gate_post "$client" "$WORK/body.json"
+  case "$CODE" in
+    201)
+      check_201 "gate: " "$client"
+      id="$POSTED_ID"
+      tag="$scen run $n (run $id)"
+      log "gate: run $id queued at position $POSTED_POS"
+      start_stream "$id"
+      if follow_stream "$id" "gate: "; then
+        ENQUEUED="" # seen to end; its id stays in the run records
+        jq --arg sc "$scen" --slurpfile cat "$WORK/catalog.json" "$GATE_EVAL_JQ" "$WORK/end.json" > "$WORK/eval.json" 2> /dev/null ||
+          echo '{"completed": false, "status": "?", "memory": "missing", "cpu": "missing", "memory_rise": "-", "cpu_rise": "-", "problems": ["its end event could not be evaluated"]}' > "$WORK/eval.json"
+      else
+        echo '{"completed": false, "status": "unknown (event stream lost)", "memory": "unknown", "cpu": "unknown", "memory_rise": "-", "cpu_rise": "-", "problems": []}' > "$WORK/eval.json"
+        fail "$tag: ${STREAM_FAIL#gate: }"
+      fi
+      if read_lab "$WORK/lab-after.json"; then
+        jq -n --slurpfile b "$WORK/lab-before.json" --slurpfile a "$WORK/lab-after.json" "$COMPARE_JQ" > "$WORK/cmp.json"
+        jq --arg t "$tgt" "$TOPS_JQ" "$WORK/lab-after.json" > "$WORK/top-after.json"
+        mv "$WORK/lab-after.json" "$WORK/lab-before.json"
+      else
+        echo '{"restarts": null, "oom_kills": null, "notes": []}' > "$WORK/cmp.json"
+        fail "$tag: $LAB_ERR; so the gate cannot tell whether a pod restarted, and starts no new run"
+        GATE_STOP=1
+      fi ;;
+    000) die "gate: POST /api/v1/demo/runs as $client got $(answer); it may have queued a run, so the gate stops here" ;;
+    *)
+      fail "$tag: POST /api/v1/demo/runs as $client answered $(answer); expected 201, so the gate starts no new run"
+      GATE_STOP=1 ;;
+  esac
+  jq -r '.problems[]' "$WORK/eval.json" > "$WORK/eval.lines"
+  while IFS= read -r line; do fail "$tag: $line"; done < "$WORK/eval.lines"
+  jq -r '.notes[]' "$WORK/cmp.json" > "$WORK/cmp.lines"
+  while IFS= read -r line; do fail "$tag: $line"; done < "$WORK/cmp.lines"
+  jq -cn --arg sc "$scen" --argjson n "$n" --arg client "$client" --arg id "$id" \
+    --slurpfile ev "$WORK/eval.json" --slurpfile cmp "$WORK/cmp.json" \
+    --slurpfile tb "$WORK/top-before.json" --slurpfile ta "$WORK/top-after.json" \
+    '{scenario: $sc, n: $n, client: $client, run_id: (if $id == "" then null else $id end),
+      completed: $ev[0].completed, memory: $ev[0].memory, cpu: $ev[0].cpu,
+      restarts: $cmp[0].restarts, oom_kills: $cmp[0].oom_kills, top_before: $tb[0], top_after: $ta[0]}' \
+    >> "$WORK/gate-runs.jsonl"
+  log "gate: $tag: $(jq -r '(if .completed then "completed" else "not completed (\(.status))" end)
+    + "; fault_observed memory \(.memory) (\(.memory_rise)), cpu \(.cpu) (\(.cpu_rise))"' "$WORK/eval.json"); restarts $(jq -r '.restarts // "unknown"' "$WORK/cmp.json"), OOM kills $(jq -r '.oom_kills // "unknown"' "$WORK/cmp.json"); target memory $(jq -r 'to_entries | map("\(.key) \(.value // "n/a")") | join(", ") | if . == "" then "n/a" else . end' "$WORK/top-after.json")"
+  if [ "$(jq '(.restarts // 0) + (.oom_kills // 0)' "$WORK/cmp.json")" != 0 ]; then
+    GATE_STOP=1
+    log "gate: a pod restarted or was OOM-killed, so no new run is started: look at the lab first (bash scripts/lab-up.sh status)"
+  fi
+}
+
+do_gate() {
+  local scen n
+  : > "$WORK/failures"
+  : > "$WORK/gate-runs.jsonl"
+  wait_reachable demo /api/v1/demo/health
+  [ "$CODE" = 200 ] || die "GET /api/v1/demo/health answered $(answer); the gate starts no run on a lab that is not healthy"
+  read_catalog "" 1
+  GATE_IDS="$CATALOG_IDS"
+  if [ -n "$GATE_SCENARIO" ]; then
+    case " $CATALOG_IDS " in
+      *" $GATE_SCENARIO "*) GATE_IDS="$GATE_SCENARIO" ;;
+      *) log "--scenario $GATE_SCENARIO is not in manteion's catalog, which lists: $CATALOG_IDS. Nothing was run."; exit 2 ;;
+    esac
+  fi
+  read_lab "$WORK/lab-before.json" || die "$LAB_ERR; the gate starts no run without a first pod read to compare with"
+  GATE_STARTED=1
+  log "gate: $GATE_REPEAT run(s) of each of: $GATE_IDS (one after another, about 2.5 minutes per run on the lab)"
+  for scen in $GATE_IDS; do
+    n=1
+    while [ "$n" -le "$GATE_REPEAT" ] && [ "$GATE_STOP" = 0 ]; do
+      gate_run "$scen" "$n"
+      n=$((n + 1))
+    done
+    [ "$GATE_STOP" = 0 ] || break
+  done
+  [ ! -s "$WORK/failures" ] || exit 1
 }
 
 do_enqueue() {
@@ -1180,5 +1762,6 @@ case "$MODE" in
   enqueue) do_enqueue ;;
   show) do_show ;;
   rules) do_rules ;;
+  gate) do_gate ;;
 esac
 exit 0
