@@ -107,7 +107,6 @@ Notes:
 - Run `go fmt` and `goimports` on changed Go files. Go 1.25 (the service images build with `golang:1.25.6-alpine`).
 - Commits use conventional-commit subjects with a scope (`feat(k8s): ...`, `docs(observability): ...`); one commit per request, files staged by name. The owner manages branches and merges, so do not push or open pull or merge requests unless asked; when asked to push, use `github`.
 - `docs/` describes current reality only. Brainstorming specs and implementation plans stay local under `docs/superpowers/`, which is not gitignored here: do not commit them. `docs/plans/` holds older plans, kept as history.
-- `microservices-demo-go/src/currencyservice/AGENTS.md` is the original transcompiler brief from the port, not current guidance.
 
 ## Read these
 
