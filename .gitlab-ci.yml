@@ -15,7 +15,7 @@ stages:
 
 go-verify:
   stage: verify
-  image: golang:1.25.6-alpine
+  image: golang:1.27.4-alpine
   variables:
     GOFLAGS: ""
     GOPRIVATE: "git.ucsc.edu/microfaults/*"

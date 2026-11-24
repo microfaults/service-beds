@@ -457,7 +457,7 @@ type Producer struct {
 ## Section 12 — Dockerfile (Multi-Stage Build)
 
 ```dockerfile
-FROM golang:1.25.6-alpine AS builder
+FROM golang:1.27.4-alpine AS builder
 # ... copy, build with -mod=vendor ...
 
 FROM alpine:3.22
