@@ -114,8 +114,9 @@ those `:lab` tags, adds the atropos-agent DaemonSet and puts
 recommendationservice behind the atroposd sidecar.
 
 **Pending re-sync.** `scripts/lab-images.sh` builds the three atropos images
-from the beds pin (`worktrees/atropos-beds-pin`, at atropos d39b14b). The SDK
-vendored into the eleven bed modules and the overlay's copy of the
+from the beds pin (`worktrees/atropos-beds-pin`, at atropos 7650eb6). Of the
+eleven bed modules, cartservice and productcatalogservice vendor atropos
+7650eb6. The SDK vendored into the other nine and the overlay's copy of the
 atropos-agent DaemonSet (`microservices-demo-go/overlays/lab/atropos-agent-daemonset.yaml`)
 are still from atropos df0886e. When the atropos netem plan lands, the pin
 moves to its final commit, the bed modules are re-vendored and the DaemonSet
