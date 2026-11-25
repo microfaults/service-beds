@@ -143,7 +143,9 @@ Modes:
                   so). Then the scenario's proof is judged: in each fault
                   phase fault_observed must be true in at least N - A of
                   the N runs, A being SMOKE_GATE_NULL_ALLOWED, so a null is
-                  allowed A times and a false or missing one never.
+                  allowed A times and a false or missing one never. Right
+                  after that, gate logs the scenario's line (below), now
+                  judged, on stderr as: gate: ID judged: LINE.
                   After a restart or an OOM kill, and after a POST that is
                   not 201 or a pod read that fails, no new run is started
                   and no further settle read made (the current run is
@@ -151,33 +153,41 @@ Modes:
                   a failure or an interrupt (the settle wait included), it
                   prints one line per scenario on stdout:
                     scenario=ID runs=N completed=N memory_observed=T/F/N
-                    cpu_observed=T/F/N null_allowed=A proof=RESULT
+                    cpu_observed=T/F/N null_allowed=A proof=PROOF
                     restarts=N oom_kills=N demo_rules=RULES
                     target_memory=SERVICE:BEFORE->AFTER[,...]
-                    target_memory_max=SERVICE:MAX[,...]
+                    target_memory_max=SERVICE:MAX[,...] result=RESULT
                   runs counts the runs gate tried (a refused POST included);
                   completed those that ended completed as the scenario they
                   asked for (its id; phases baseline, memory, cpu, all
                   completed, the fault phases on the catalog's target and
                   intensity); memory_observed and cpu_observed count that
                   phase's fault_observed true/false/null; proof is ok,
-                  failed:PHASES (the fault phases with too few true) or
-                  unjudged (the gate stopped before the scenario's settle
-                  read); restarts and oom_kills include the settle read;
-                  demo_rules is the number of enabled demo-run-* rules,
-                  skipped, failed (a read failed) or n/a (not reached);
-                  target_memory is kubectl top's memory of the scenario's
-                  target pods before its first run and at its settle read,
-                  target_memory_max the highest after a run or at the
-                  settle read (n/a when the metrics are unavailable). gate
-                  fails (exit 1) when any run did not complete, any
-                  fault_observed was false or missing, a fault phase had
-                  fewer than N - A true, any pod restarted or was
-                  OOM-killed, a target was over SMOKE_GATE_MEM_MAX_MI, or a
-                  demo-run-* rule was enabled with no run queued or
-                  running. A run takes about 2.5 minutes on the lab, and
-                  each scenario adds its settle wait. A scenario is released
-                  after ten clean runs:
+                  failed:PHASES (the fault phases with too few true, or
+                  with a false or missing fault_observed) or unjudged (the
+                  gate stopped before the scenario's settle read, and no
+                  run had a false or missing one); restarts and oom_kills
+                  include the settle read; demo_rules is the number of
+                  enabled demo-run-* rules, skipped, failed (a read failed)
+                  or n/a (not reached); target_memory is kubectl top's
+                  memory of the scenario's target pods before its first
+                  run and at its settle read, target_memory_max the highest
+                  after a run or at the settle read (n/a when the metrics
+                  are unavailable); result is the scenario's own verdict:
+                  fail:REASONS, with the reasons that apply in this order:
+                  runs (a run did not complete as asked), proof (failed),
+                  restarts, oom_kills, demo_rules (an enabled demo-run-*
+                  rule, or the check failed) and memory (a target over
+                  SMOKE_GATE_MEM_MAX_MI; n/a never counts); else pass, or
+                  unjudged when the gate stopped before the scenario's
+                  settle read or that read failed. gate fails (exit 1)
+                  when any run did not complete, any fault_observed was
+                  false or missing, a fault phase had fewer than N - A
+                  true, any pod restarted or was OOM-killed, a target was
+                  over SMOKE_GATE_MEM_MAX_MI, or a demo-run-* rule was
+                  enabled with no run queued or running. A run takes about
+                  2.5 minutes on the lab, and each scenario adds its settle
+                  wait. A scenario is released after ten clean runs:
                     scripts/lab-demo-smoke.sh gate --repeat 10
 
 Like the public edge, full, enqueue and gate send the edge secret and a
@@ -212,7 +222,9 @@ Options:
                   cpu: each {true, false, null}}, null_allowed, proof,
                   proof_failed, restarts, oom_kills, demo_rules:{check,
                   enabled}, target_memory:{SERVICE:{before, after, max}},
-                  run_ids}], failures}
+                  run_ids, result, reasons}], failures}; result is pass,
+                  fail or unjudged, and reasons ([] unless fail) are the
+                  line's REASONS
   --repeat N      gate only: runs per scenario (1 to 100; default 1)
   --scenario ID   gate only: just this scenario (an id the catalog lists)
   -h, --help      show this text
@@ -1671,10 +1683,18 @@ else
         else empty end]
 end'
 
-# GATE_SUM_JQ ($allow): one entry per scenario gate chose ($ids, in order)
-# from the records ($runs: kind "run", one per run, and kind "settle", one per
-# settle read), with the targets from the catalog ($cat). A scenario without a
-# settle record is "unjudged": the gate stopped before it.
+# GATE_SUM_JQ ($allow, $memmax): one entry per scenario gate chose ($ids, in
+# order) from the records ($runs: kind "run", one per run, and kind "settle",
+# one per settle read), with the targets from the catalog ($cat). proof is the
+# settle read's judgment; without a settle record it is "failed" when a run
+# already had a false or missing fault_observed, else "unjudged" (the gate
+# stopped before it). result is the scenario's own verdict: "fail" with
+# reasons, in this order, each only when it applies: runs (a run did not
+# complete as asked, a refused POST included), proof (failed), restarts,
+# oom_kills, demo_rules (an enabled demo-run-* rule, or the check failed) and
+# memory (a target's highest working set over $memmax Mi); with no reason,
+# "pass" once the scenario's settle read was made, and "unjudged" when the gate
+# stopped before that read or the read failed.
 # shellcheck disable=SC2016
 GATE_SUM_JQ="$JQ_MIB"'
 def cnt($r; $k): {"true": ([$r[] | select(.[$k] == "true")] | length),
@@ -1684,11 +1704,17 @@ def cnt($r; $k): {"true": ([$r[] | select(.[$k] == "true")] | length),
   | [$runs[] | select(.kind == "run" and .scenario == $id)] as $r
   | ([$runs[] | select(.kind == "settle" and .scenario == $id)] | .[0]) as $st
   | ([$cat[0].scenarios[] | select(.id == $id) | .phases[] | .target | select(type == "string")] | unique) as $ts
+  | [("memory", "cpu") as $k | select(any($r[]; .[$k] == "false" or .[$k] == "missing" or .[$k] == "invalid"))
+     | $k] as $neg
+  | ([$ts[] as $t
+      | {key: $t, value: ([($r[] | select(.after_read == true)), ($st | select(. != null))
+                           | .top_after | select(type == "object") | .[$t] | mib | select(. != null)] | max)}]
+     | from_entries) as $peak
   | {id: $id, runs: ($r | length), completed: ([$r[] | select(.completed == true)] | length),
      fault_observed: {memory: cnt($r; "memory"), cpu: cnt($r; "cpu")},
      null_allowed: $allow,
-     proof: (if $st == null then "unjudged" else $st.proof end),
-     proof_failed: (if $st == null then null else $st.proof_failed end),
+     proof: (if $st != null then $st.proof elif ($neg | length) > 0 then "failed" else "unjudged" end),
+     proof_failed: (if $st != null then $st.proof_failed elif ($neg | length) > 0 then $neg else null end),
      restarts: ([$r[], $st | select(. != null) | .restarts // 0] | add // 0),
      oom_kills: ([$r[], $st | select(. != null) | .oom_kills // 0] | add // 0),
      demo_rules: (if $st == null then {check: "not reached", enabled: []}
@@ -1698,10 +1724,19 @@ def cnt($r; $k): {"true": ([$r[] | select(.[$k] == "true")] | length),
            before: (if ($r | length) > 0 then $r[0].top_before[$t] else null end),
            after: (if $st != null and $st.top_after != null then $st.top_after[$t]
                    elif ($r | length) > 0 then $r[-1].top_after[$t] else null end),
-           max: ([($r[] | select(.after_read == true)), ($st | select(. != null))
-                  | .top_after | select(type == "object") | .[$t] | mib | select(. != null)] | max | mitext)}}]
+           max: ($peak[$t] | mitext)}}]
        | from_entries),
-     run_ids: [$r[] | .run_id | select(. != null)]} ]'
+     run_ids: [$r[] | .run_id | select(. != null)]}
+  | [(select(.runs > .completed) | "runs"),
+     (select(.proof == "failed") | "proof"),
+     (select(.restarts > 0) | "restarts"),
+     (select(.oom_kills > 0) | "oom_kills"),
+     (select(.demo_rules.check == "failed" or (.demo_rules.check == "done" and (.demo_rules.enabled | length) > 0))
+      | "demo_rules"),
+     (select(any($peak[]; . != null and . > $memmax)) | "memory")] as $why
+  | . + {result: (if ($why | length) > 0 then "fail" elif $st != null and $st.restarts != null then "pass"
+                  else "unjudged" end),
+         reasons: $why} ]'
 # shellcheck disable=SC2016
 GATE_LINES_JQ='.[] | "scenario=\(.id) runs=\(.runs) completed=\(.completed)"
   + " memory_observed=\(.fault_observed.memory | "\(.["true"])/\(.["false"])/\(.["null"])")"
@@ -1714,24 +1749,29 @@ GATE_LINES_JQ='.[] | "scenario=\(.id) runs=\(.runs) completed=\(.completed)"
   + " target_memory=\(.target_memory | to_entries
       | map("\(.key):\(.value.before // "n/a")->\(.value.after // "n/a")") | join(",") | if . == "" then "n/a" else . end)"
   + " target_memory_max=\(.target_memory | to_entries
-      | map("\(.key):\(.value.max // "n/a")") | join(",") | if . == "" then "n/a" else . end)"'
+      | map("\(.key):\(.value.max // "n/a")") | join(",") | if . == "" then "n/a" else . end)"
+  + " result=\(.result)" + (if .result == "fail" then ":" + (.reasons | join(",")) else "" end)'
 
-# PROOF_JQ ($sc, $need): the fault phases of scenario $sc whose fault_observed
-# was true in fewer than $need of its runs ($runs: the records), with counts.
+# PROOF_JQ ($sc, $need): the fault phases of scenario $sc that fail its proof,
+# with counts: those whose fault_observed was true in fewer than $need of its
+# runs ($runs: the records), and those with a false or a missing (or invalid)
+# one, which the gate never allows. other_n counts runs never evaluated.
 # shellcheck disable=SC2016
 PROOF_JQ='[$runs[] | select(.kind == "run" and .scenario == $sc)] as $r
 | [("memory", "cpu") as $k
    | {phase: $k, runs: ($r | length),
       true_n: ([$r[] | select(.[$k] == "true")] | length),
       false_n: ([$r[] | select(.[$k] == "false")] | length),
-      null_n: ([$r[] | select(.[$k] == "null")] | length)}
-   | .other_n = .runs - .true_n - .false_n - .null_n
-   | select(.true_n < $need)]'
+      null_n: ([$r[] | select(.[$k] == "null")] | length),
+      missing_n: ([$r[] | select(.[$k] == "missing" or .[$k] == "invalid")] | length)}
+   | .other_n = .runs - .true_n - .false_n - .null_n - .missing_n
+   | select(.true_n < $need or .false_n > 0 or .missing_n > 0)]'
 
 # gate_proof SCENARIO: judges the scenario's proof once its runs are made: in
 # each fault phase fault_observed must be true in at least N - GATE_ALLOW of
-# its N runs. Fails each phase that falls short; sets PROOF (ok or failed) and
-# PROOF_FAILED (those phases, comma-separated).
+# its N runs, and never false or missing. Fails each phase that breaks either
+# rule, saying which; sets PROOF (ok or failed) and PROOF_FAILED (those
+# phases, comma-separated).
 PROOF=""
 PROOF_FAILED=""
 gate_proof() {
@@ -1741,8 +1781,10 @@ gate_proof() {
   PROOF_FAILED="$(jq -r 'map(.phase) | join(",")' "$WORK/proof.json")"
   jq -r --arg sc "$scen" --argjson need "$need" --argjson allow "$GATE_ALLOW" '.[]
     | "\($sc): phase \(.phase): fault_observed true in \(.true_n) of \(.runs) runs (false \(.false_n), null \(.null_n)"
-      + (if .other_n > 0 then ", unknown \(.other_n)" else "" end)
-      + "); the gate needs at least \($need) (SMOKE_GATE_NULL_ALLOWED=\($allow))"' "$WORK/proof.json" > "$WORK/proof.lines"
+      + (if .missing_n > 0 then ", missing or invalid \(.missing_n)" else "" end)
+      + (if .other_n > 0 then ", unknown \(.other_n)" else "" end) + "); "
+      + (if .true_n < $need then "the gate needs at least \($need) (SMOKE_GATE_NULL_ALLOWED=\($allow))"
+         else "the gate allows no false or missing fault_observed" end)' "$WORK/proof.json" > "$WORK/proof.lines"
   while IFS= read -r line; do fail "$line"; done < "$WORK/proof.lines"
   if [ -n "$PROOF_FAILED" ]; then PROOF=failed; else PROOF=ok; fi
 }
@@ -1791,14 +1833,20 @@ gate_rules() {
 }
 
 GATE_IDS=""
+# gate_sum IDS FILE: GATE_SUM_JQ over the records so far, for the scenarios IDS
+# (space-separated), into FILE.
+gate_sum() {
+  jq -n --slurpfile runs "$WORK/gate-runs.jsonl" --slurpfile cat "$WORK/catalog.json" --arg ids "$1" \
+    --argjson allow "$GATE_ALLOW" --argjson memmax "$SMOKE_GATE_MEM_MAX_MI" "$GATE_SUM_JQ" > "$2"
+}
+
 # gate_summary RC: the scenario lines on stdout, the verdict on stderr, and
 # --out. Runs from cleanup on every exit once gate has started.
 gate_summary() {
   local verdict=fail made planned nulls skipped line
   case "$1" in 0) verdict=pass ;; 129 | 130 | 143) verdict=interrupted ;; esac
   touch "$WORK/gate-runs.jsonl" "$WORK/failures"
-  jq -n --slurpfile runs "$WORK/gate-runs.jsonl" --slurpfile cat "$WORK/catalog.json" --arg ids "$GATE_IDS" \
-    --argjson allow "$GATE_ALLOW" "$GATE_SUM_JQ" > "$WORK/gate-sum.json" || return 1
+  gate_sum "$GATE_IDS" "$WORK/gate-sum.json" || return 1
   jq -r "$GATE_LINES_JQ" "$WORK/gate-sum.json" || return 1
   made="$(jq -s '[.[] | select(.kind == "run")] | length' "$WORK/gate-runs.jsonl")"
   # shellcheck disable=SC2086 # the ids, validated by read_catalog, as words
@@ -1937,7 +1985,8 @@ gate_run() {
 # (memory peaks after its phase, so an OOM kill can come after a run's end),
 # then the settle read: one more pod read, compared with the read after the
 # last run, and kept as the next scenario's "before". Then the targets'
-# memory, the demo-run-* rules and the scenario's proof; record it all.
+# memory, the demo-run-* rules and the scenario's proof; record it all, and
+# log the scenario's line, now judged, before the next scenario starts.
 gate_settle() {
   local scen="$1" tag tgt line
   tag="$scen settle read"
@@ -1967,6 +2016,11 @@ gate_settle() {
       rules_check: $rc, rules_enabled: [$rules[0][] | .name], proof: $proof,
       proof_failed: ($pf | split(",") | map(select(length > 0)))}' >> "$WORK/gate-runs.jsonl"
   log "gate: $tag: restarts $(jq -r '.restarts // "unknown"' "$WORK/cmp.json"), OOM kills $(jq -r '.oom_kills // "unknown"' "$WORK/cmp.json"); target memory $(jq -r 'if type != "object" then "unknown" else (to_entries | map("\(.key) \(.value // "n/a")") | join(", ") | if . == "" then "n/a" else . end) end' "$WORK/top-after.json"); demo-run-* rule check $RULES_CHECK; proof $PROOF${PROOF_FAILED:+ ($PROOF_FAILED)}"
+  if gate_sum "$scen" "$WORK/judged.json" && line="$(jq -r "$GATE_LINES_JQ" "$WORK/judged.json")"; then
+    log "gate: $scen judged: $line"
+  else
+    log "warning: could not print the judged line of $scen"
+  fi
   if [ "$(jq '(.restarts // 0) + (.oom_kills // 0)' "$WORK/cmp.json")" != 0 ]; then
     GATE_STOP=1
     log "gate: a pod restarted or was OOM-killed, so no new run is started: look at the lab first (bash scripts/lab-up.sh status)"
