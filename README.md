@@ -46,7 +46,6 @@ zeus sends load to the bed. Every atropos instance long-polls manteion for its d
 | `Walkthrough.md` | History. It documents atropos APIs that no longer exist (`atropos.Init`, `FaultAdminHandler`, `MetricsHandler`, `IngressMiddleware`). |
 | `observability/` | `README.md` describes the retired-VM topology, and its deploy runbook must not be applied to the lab box. `mac/` is the Docker Compose gateway stack (Tempo, Loki, Grafana) that topology used; the `demo` overlay does not export to it. |
 | `docs/plans/` | Executed plans, kept as history. |
-| `microservices-demo/` | An empty directory in a checkout. Edit `microservices-demo-go/`. |
 
 `overlays/lab` is also the only place where a service (`recommendationservice`) runs atropos as the `atroposd` sidecar with the node agent. In the `demo` overlay all eleven services run atropos in process, so network rules such as `network/packet_loss` are skipped there as unsupported.
 

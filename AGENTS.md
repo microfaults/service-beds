@@ -1,6 +1,6 @@
 # service-beds
 
-The system faults-lab measures: a Go port of Google's Online Boutique in `microservices-demo-go/` (eleven services, each its own Go module) with atropos embedded through `atropos.Serve`, plus its k3s manifests and the observability stack. `microservices-demo/` is the upstream original, kept only as reference.
+The system faults-lab measures: a Go port of Google's Online Boutique in `microservices-demo-go/` (eleven services, each its own Go module) with atropos embedded through `atropos.Serve`, plus its k3s manifests and the observability stack. The upstream original is not in this repository: `microservices-demo` was a submodule link with no `.gitmodules` entry, removed because `actions/checkout` fails on it.
 
 ## Workspace
 
@@ -91,7 +91,7 @@ Notes:
 
 ## Where the code misleads
 
-- Edit `microservices-demo-go/`, not `microservices-demo/`.
+- A `microservices-demo/` directory in an older checkout is an empty leftover of that submodule link. The code is in `microservices-demo-go/`.
 - `vendor/` is gitignored, yet every service Dockerfile builds with `-mod=vendor`. The vendored atropos SDK is whatever was last vendored on this machine, not what `go.mod` names. Since 2026-11-25 cartservice and productcatalogservice vendor atropos-go `7650eb6` through the beds pin `worktrees/atropos-beds-pin` (now at that commit) and the other nine services still match `worktrees/atropos-pin`, while `scripts/lab-images.sh` builds the sidecar and agent images from `worktrees/atropos-beds-pin` (through the `worktrees/atropos-go` symlink, overridable with `ATROPOS_GO`). The "pending re-sync" note in `observability/README.md` §3 tracks this.
 - Each module's `go.mod` has `replace git.ucsc.edu/microfaults/atropos-go => ../../../../atropos-go` (cartservice's module, `src/cartservice/src`, sits one level deeper and has `../../../../../atropos-go`), which resolves to that same symlink. The differing `require` versions (v0.1.3 in most modules, v0.1.0 in cartservice) mean nothing because of the replace.
 - CI is GitHub Actions on Blacksmith runners (`.github/workflows/ci.yml`), on pull requests and on pushes to `main` and `develop`; `.gitlab-ci.yml` is the legacy pipeline of the old `origin` remote. Its `modules` job checks this repository out beside atropos-go at the commit named by `ATROPOS_REF` in the workflow (`df0886e`, the `atropos-pin` commit), so the replace above resolves, and runs `go vet`, `go build` and `go test` in every module with no `vendor/` tree. Nine modules need a `go mod tidy` before they build against `7650eb6`. Its `scripts` job runs the four offline script tests listed under Commands. CI builds no service image: the Dockerfiles need the gitignored `vendor/`. `.github/workflows/mirror-to-gitlab.yml` is a manual job from the GitLab era.
