@@ -1,0 +1,78 @@
+# Runs on Blacksmith runners (the blacksmith.sh GitHub App is installed on the
+# microfaults organization). Actions are pinned by commit; Dependabot moves them.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, develop]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  # The atropos-go commit every bed module is checked against. Each module's
+  # go.mod replaces atropos-go with a sibling checkout, and the modules do not
+  # all build against newer atropos commits until they are re-vendored.
+  ATROPOS_REF: df0886e7f662fc002fa9e353633a0b001138840e
+
+jobs:
+  # go vet, go build and go test in every module under microservices-demo-go/src.
+  modules:
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: service-beds
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: microfaults/atropos-go
+          ref: ${{ env.ATROPOS_REF }}
+          path: atropos-go
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: service-beds/microservices-demo-go/src/frontend/go.mod
+          cache-dependency-path: |
+            service-beds/microservices-demo-go/src/**/go.sum
+            atropos-go/go.sum
+      - name: Vet, build and test each module
+        working-directory: service-beds
+        run: |
+          fail=0
+          for gomod in $(find microservices-demo-go/src -name go.mod | sort); do
+            dir=$(dirname "$gomod")
+            echo "::group::$dir"
+            if ! (cd "$dir" && go vet ./... && go build ./... && go test -count=1 ./...); then
+              echo "::error title=$dir::go vet, go build or go test failed"
+              fail=1
+            fi
+            echo "::endgroup::"
+          done
+          exit "$fail"
+
+  # Offline tests of the lab deploy scripts: the manifest gate and the Secret scripts.
+  scripts:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install PyYAML
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq python3-yaml
+      - name: Manifest gate
+        working-directory: scripts
+        run: python3 -m unittest test_lab_manifests
+      - run: bash scripts/test-lab-pg-secret.sh
+      - run: bash scripts/test-lab-demo-secret.sh
+      - run: bash scripts/test-lab-up-secrets.sh

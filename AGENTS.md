@@ -28,10 +28,10 @@ Remotes: `github` (github.com/microfaults, public) is the primary remote; `origi
 Run from the repo root unless noted.
 
 ```bash
-# What CI's go-verify does, per module (cartservice's module is src/cartservice/src):
-(cd microservices-demo-go/src/productcatalogservice && go vet ./... && go build ./...)
+# What CI's modules job does, per module (cartservice's module is src/cartservice/src):
+(cd microservices-demo-go/src/productcatalogservice && go vet ./... && go build ./... && go test ./...)
 # Unit tests exist only in frontend, productcatalogservice, shippingservice,
-# recommendationservice and checkoutservice; CI does not run them.
+# recommendationservice and checkoutservice.
 (cd microservices-demo-go/src/frontend && go test ./...)
 
 # Re-vendor every module (tidy + go mod vendor); "add" also writes the local atropos replace:
@@ -94,7 +94,7 @@ Notes:
 - Edit `microservices-demo-go/`, not `microservices-demo/`.
 - `vendor/` is gitignored, yet every service Dockerfile builds with `-mod=vendor`. The vendored atropos SDK is whatever was last vendored on this machine, not what `go.mod` names. Since 2026-11-25 cartservice and productcatalogservice vendor atropos-go `7650eb6` through the beds pin `worktrees/atropos-beds-pin` (now at that commit) and the other nine services still match `worktrees/atropos-pin`, while `scripts/lab-images.sh` builds the sidecar and agent images from `worktrees/atropos-beds-pin` (through the `worktrees/atropos-go` symlink, overridable with `ATROPOS_GO`). The "pending re-sync" note in `observability/README.md` §3 tracks this.
 - Each module's `go.mod` has `replace git.ucsc.edu/microfaults/atropos-go => ../../../../atropos-go` (cartservice's module, `src/cartservice/src`, sits one level deeper and has `../../../../../atropos-go`), which resolves to that same symlink. The differing `require` versions (v0.1.3 in most modules, v0.1.0 in cartservice) mean nothing because of the replace.
-- CI's go-verify job does not clone atropos-go, so the local replace above has nothing to resolve against in CI.
+- CI is GitHub Actions on Blacksmith runners (`.github/workflows/ci.yml`), on pull requests and on pushes to `main` and `develop`; `.gitlab-ci.yml` is the legacy pipeline of the old `origin` remote. Its `modules` job checks this repository out beside atropos-go at the commit named by `ATROPOS_REF` in the workflow (`df0886e`, the `atropos-pin` commit), so the replace above resolves, and runs `go vet`, `go build` and `go test` in every module with no `vendor/` tree. Nine modules need a `go mod tidy` before they build against `7650eb6`. Its `scripts` job runs the four offline script tests listed under Commands. CI builds no service image: the Dockerfiles need the gitignored `vendor/`. `.github/workflows/mirror-to-gitlab.yml` is a manual job from the GitLab era.
 - Only `recommendationservice` runs atropos as the `atroposd` sidecar with the node agent (lab overlay). `network/packet_loss` and netem latency can only execute there. The in-process services skip those rules as unsupported (counted under category `network`, never executed). cartservice and productcatalogservice, on atropos 7650eb6, log them as `<type>/netem`. The services on df0886e log them as `<type>/proxy`: no bed service sets a `NetworkResolver`, and without one the in-process host skips every network rule whose host is `proxy`, its default.
 - Every `main.go` sets `Version: "0.1.0"`, which overrides the `MANTEION_SERVICE_VERSION=1.0.0` the manifests set.
 - Services register with manteion under their full names (`productcatalogservice`, `cartservice`, ...). The routes each service publishes are the `Routes` it passes to `atropos.Serve` in its `main.go`; for example checkout is `POST /placeorder` on checkoutservice, and `/cart/checkout` is a frontend route.
@@ -107,7 +107,7 @@ Notes:
 
 ## Conventions
 
-- Run `go fmt` and `goimports` on changed Go files. Go 1.27: every module declares `go 1.27.3`, and the service images and CI's go-verify job build with `golang:1.27.4-alpine`.
+- Run `go fmt` and `goimports` on changed Go files. Go 1.27: every module declares `go 1.27.3`, the service images build with `golang:1.27.4-alpine`, and CI installs the Go version `frontend/go.mod` names.
 - Commits use conventional-commit subjects with a scope (`feat(k8s): ...`, `docs(observability): ...`); one commit per request, files staged by name. The owner manages branches and merges, so do not push or open pull or merge requests unless asked; when asked to push, use `github`.
 - `docs/` describes current reality only. Brainstorming specs and implementation plans stay local under `docs/superpowers/`, which is not gitignored here: do not commit them. `docs/plans/` holds older plans, kept as history.
 
