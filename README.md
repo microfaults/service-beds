@@ -39,7 +39,7 @@ zeus sends load to the bed. Every atropos instance long-polls manteion for its d
 | `microservices-demo-go/src/` | Live. The eleven services. |
 | `microservices-demo-go/kubernetes-manifests/` | Live. The kustomize base: one file per service, the OTel collector, Prometheus, Kafka. |
 | `microservices-demo-go/overlays/demo`, `overlays/demo-namespace` | Live. What the lab runs: namespace `faults-lab` with its quota, and the lean bed. |
-| `scripts/lab-*.sh`, `scripts/lab_manifests.py` | Live. Build, render, load, apply and smoke-test the lab. |
+| `scripts/lab-*.sh`, `scripts/lab_manifests.py` | Live. Build, render, apply and smoke-test the lab. |
 | `microservices-demo-go/tests/` | An endpoint smoke test run from a curl pod inside the cluster. Its README still names namespace `default`. |
 | `microservices-demo-go/overlays/lab` | History. The retired-VM deployment: namespace `default`, a NodePort, a ClusterRole, hostPath volumes, a privileged DaemonSet. |
 | `microservices-demo-go/kubernetes-manifests/legacy/`, `scripts/vm-prep/` | History, from the same VMs. |
@@ -106,14 +106,13 @@ Actions are pinned by commit and Dependabot proposes updates for them. Base imag
 
 ## Deploying the lab
 
-`scripts/lab-up.sh` is the only supported way to deploy. It puts manteion with Postgres, zeus, the `demo` overlay of the bed, Prometheus and an OTel collector into namespace `faults-lab` on the k3s box, under a ResourceQuota of 4 CPU and 8Gi. Everything is built on the machine that runs the script. The box only runs `kubectl`, over ssh, as a normal user without sudo, and it is reachable only from its own LAN.
+`scripts/lab-up.sh` is the only supported way to deploy. It puts manteion with Postgres, zeus, the `demo` overlay of the bed, Prometheus and an OTel collector into namespace `faults-lab` on the k3s box, under a ResourceQuota of 4 CPU and 8Gi. The machine that runs the script prepares the sources and renders the manifests, and needs Go but no Docker. The images are built on the box, in a pod. Everything on the box goes through `kubectl`, over ssh, as a normal user without sudo, and the box is reachable only from its own LAN.
 
 ```bash
-export LAB_SSH=<user>@<lab-host>     # needed by load, apply and status
-export ATROPOS_GO=<atropos-go tree>  # required, no default
+export LAB_SSH=<user>@<lab-host>     # needed by build, apply, status and restore
 export MANTEION_GO=<manteion-go tree> ZEUS_GO=<zeus-go tree>   # defaults: ../manteion-go, ../zeus-go
 
-bash scripts/lab-up.sh all           # build, load, apply
+bash scripts/lab-up.sh all           # build, apply
 bash scripts/lab-up.sh tags          # print the 13 image references
 bash scripts/lab-up.sh render > stack.yaml
 bash scripts/lab-up.sh status
@@ -121,14 +120,14 @@ bash scripts/lab-up.sh status
 
 Stages run in the order given on the command line.
 
-- `build` makes 13 linux/amd64 images: the eleven bed images through `scripts/lab-images.sh`, and manteion and zeus from a `git archive` of the commit captured when the script started.
-- `tags` prints the image references. A bed tag is built from the last commit that touched that service's source directory and a hash of its `vendor/` tree, so a commit elsewhere in the repository re-tags nothing.
+- `build` builds, on the box, those of the 13 linux/amd64 images whose tag the box lacks: the eleven bed images from each service's source directory, and manteion and zeus from a `git archive` of the commit captured when the script started. While it builds, every Deployment in `faults-lab` is scaled to 0, because the build does not fit the quota beside the running stack; Postgres and the collector stay up. The build runs in a transient `lab-builder` pod (rootless BuildKit), which imports each image into k3s's containerd; there is no registry. `REBUILD=1` builds all 13 again.
+- `tags` prints the image references. A bed tag is built from the last commit that touched that service's source directory and a hash of its `vendor/` tree, so a commit elsewhere in the repository re-tags nothing. manteion's tag names its commit and the atropos-go version its `go.mod` requires.
 - `render` writes the whole stack as one YAML stream, retagged and checked by `scripts/lab_manifests.py`. The check rejects, among other things, anything outside `faults-lab`, NodePort and LoadBalancer Services, hostPath volumes, privileged containers, untagged or `latest` images, inline Secret data and a resource total over 3900m CPU or 7680Mi memory. Rendering needs no access to the box.
-- `load` sends the images the box lacks through a transient `image-loader` pod; there is no registry.
 - `apply` refuses to proceed unless all 13 images are on the box, creates the Postgres and demo-edge Secrets once, applies the stack, waits for every rollout and then for the zeus bootstrap, and prints `lab ready`.
 - `status` shows pods, Services, PVCs, quota usage and the two bootstrap facts.
+- `restore` scales the Deployments back and deletes the `lab-builder` pod. `build` does both itself, also when it fails; `restore` is for a build that was killed before it could.
 
-`build`, `load` and `apply` refuse uncommitted changes in a bed service's source directory, and `render` refuses them under manteion-go's or zeus-go's `kubernetes-manifests`; `ALLOW_DIRTY=1` overrides both. Do not run `kubectl apply -k` on `overlays/demo` directly. Every Deployment there uses the Recreate strategy, and a direct apply names untagged images that cannot be pulled, so it stops the running pods and replaces them with nothing.
+`build` and `apply` refuse uncommitted changes in a bed service's source directory, and `render` refuses them under manteion-go's or zeus-go's `kubernetes-manifests`; `ALLOW_DIRTY=1` overrides both. Do not run `kubectl apply -k` on `overlays/demo` directly. Every Deployment there uses the Recreate strategy, and a direct apply names untagged images that cannot be pulled, so it stops the running pods and replaces them with nothing.
 
 Two scripts check a deployed lab:
 
