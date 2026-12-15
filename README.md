@@ -88,12 +88,21 @@ bash scripts/test-lab-up-secrets.sh     # lab-up.sh's Secret steps in apply and 
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on [Blacksmith](https://www.blacksmith.sh) runners for every pull request and every push to `main` or `develop`. It has two jobs:
+The workflows run on [Blacksmith](https://www.blacksmith.sh) runners.
+
+| Workflow | Runs on | What it does |
+|---|---|---|
+| `ci.yml` | every pull request, every push to `develop` or `main` | the checks, on arm64 |
+| `ci-x64.yml` | a pull request labelled `ci:x64`, or started by hand | the same checks, on x64 |
+
+The checks live in `checks.yml`:
 
 - `modules` checks this repository out beside atropos-go, at the commit named by `ATROPOS_REF` in the workflow, and runs `go vet`, `go build` and `go test` in every module under `microservices-demo-go/src`, without `vendor/` trees.
 - `scripts` runs the four script tests above.
 
-No job builds a service image, because the Dockerfiles need the gitignored `vendor/` trees. Actions are pinned by commit and Dependabot proposes the updates.
+No job builds a service image, because the Dockerfiles need the gitignored `vendor/` trees. Nothing is versioned or published either: `main` is simply the branch `develop` is merged into, and the lab builds its own images with `scripts/lab-up.sh`.
+
+Actions are pinned by commit and Dependabot proposes updates for them. Base images and shared Go dependencies are not on Dependabot: they are brought over when upstream Online Boutique is compared.
 
 ## Deploying the lab
 
@@ -130,7 +139,7 @@ Two scripts check a deployed lab:
 
 ## Upstream and licence
 
-The services derive from Google's Online Boutique, which is published under the Apache License 2.0. Several dozen files here, mostly manifests and frontend sources, still carry upstream's `Copyright Google LLC` Apache-2.0 header. This repository does not yet have a top-level `LICENSE` file.
+The services derive from Google's Online Boutique, which is published under the Apache License 2.0. Several dozen files here, mostly manifests and frontend sources, still carry upstream's `Copyright Google LLC` Apache-2.0 header. This repository is licensed under the [Apache License 2.0](LICENSE) too; `NOTICE` records the derivation. Upstream was last compared at its state of 2026-12-14 (after release v0.10.7).
 
 ## Project report
 

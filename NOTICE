@@ -1,0 +1,7 @@
+service-beds
+Copyright 2026 microfaults
+
+The services under microservices-demo-go/ derive from Online Boutique
+(https://github.com/GoogleCloudPlatform/microservices-demo),
+Copyright Google LLC, licensed under the Apache License, Version 2.0.
+Files that still carry Google's copyright header keep it.
