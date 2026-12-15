@@ -26,8 +26,11 @@ namespace: faults-lab
 resources:
   - ../../kubernetes-manifests
 images:
+  # Pinned to the digest the lab has run since 2026-11-18, so a redeploy
+  # cannot pick up a different build of the tag.
   - name: redis
     newTag: 7.4-alpine
+    digest: sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
 patches:
   - path: delete-unused.yaml
   - path: otel-collector.yaml
