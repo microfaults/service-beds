@@ -1,0 +1,108 @@
+# Strategic-merge patch: recommendationservice behind the atroposd sidecar with
+# transparent capture (atropos-go deploy/sidecar/README.md). The init container
+# installs the iptables REDIRECT and writes the capture marker; atroposd (uid
+# 1337) registers with manteion as this pod's instrument; the app's embedded
+# Serve goes passive through ATROPOS_HOST=sidecar. Resource faults are delegated
+# to atropos-agent through the host socket mounted at /var/run/atropos-agent.
+# Adapted from atropos-go deploy/sidecar/kustomize/recommendationservice-sidecar.yaml
+# at the beds pin (worktrees/atropos-beds-pin, atropos df0886e).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: recommendationservice
+spec:
+  template:
+    spec:
+      initContainers:
+        - name: atropos-init
+          image: atropos-init:lab
+          securityContext:
+            runAsUser: 0
+            runAsNonRoot: false   # pod-level runAsNonRoot would reject uid 0
+            capabilities:
+              add: ["NET_ADMIN"]
+          env:
+            - name: ATROPOSD_INBOUND_PORTS
+              value: "8080"
+            - name: ATROPOSD_EXCLUDE_OUTBOUND_PORTS
+              value: "4317,4318"
+          volumeMounts:
+            - name: atropos-run
+              mountPath: /var/run/atropos
+      containers:
+        - name: server
+          env:
+            - name: ATROPOS_HOST
+              value: sidecar
+        - name: atroposd
+          image: atroposd:lab
+          securityContext:
+            runAsUser: 1337
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+          env:
+            - name: ATROPOS_SERVICE
+              value: recommendationservice
+            - name: MANTEION_URL
+              value: http://manteion:8080
+            - name: MANTEION_SERVICE_VERSION
+              value: "1.0.0"
+            - name: POD_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.podIP
+            - name: MANTEION_ADVERTISE_ADDR
+              value: "$(POD_IP):16020"
+            - name: ATROPOS_POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: ATROPOS_POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            # Schemeless host:port = a gRPC collector (the agent's Service).
+            - name: OTEL_EXPORTER_OTLP_ENDPOINT
+              value: otel-collector:4317
+            - name: OTEL_LOGS_EXPORTER
+              value: otlp
+            # always_on: an unsampled inbound traceparent must not suppress
+            # the sidecar's fault spans (same as the app container).
+            - name: OTEL_TRACES_SAMPLER
+              value: always_on
+            - name: ATROPOSD_CAPTURE
+              value: transparent
+            - name: ATROPOSD_INBOUND_PORTS
+              value: "8080"
+            # Non-HTTP dependencies relayed at L4; none for recommendationservice.
+            - name: ATROPOSD_RAW_TCP_PORTS
+              value: ""
+            - name: ATROPOSD_AGENT_SOCKET
+              value: /var/run/atropos-agent/agent.sock
+          ports:
+            - containerPort: 16020
+              name: atropos
+          readinessProbe:
+            httpGet:
+              path: /atropos/health
+              port: 16020
+            periodSeconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              cpu: 250m
+              memory: 128Mi
+          volumeMounts:
+            - name: atropos-run
+              mountPath: /var/run/atropos
+            - name: atropos-agent
+              mountPath: /var/run/atropos-agent
+      volumes:
+        - name: atropos-run
+          emptyDir: {}
+        - name: atropos-agent
+          hostPath:
+            path: /var/run/atropos
+            type: DirectoryOrCreate

@@ -1,0 +1,14 @@
+# Sidecar mode: the app's embedded host is passive and serves no /metrics on
+# :8080; atroposd's control port serves the http_* and atropos_* series.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-scrape-services
+data:
+  recommendationservice.yml: |
+    scrape_configs:
+      - job_name: recommendationservice
+        honor_labels: true
+        static_configs:
+          - targets: ['recommendationservice:16020']
+            labels: {service: recommendationservice}

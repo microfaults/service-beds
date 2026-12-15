@@ -1,5 +1,7 @@
 # Running the Full Stack: Service Beds + Atropos Fault Injection + Grafana
 
+> **2026-10-30:** the in-cluster collector/Tempo/Grafana described below moved to `kubernetes-manifests/legacy/`; the lab now runs a collector agent in k3s and the gateway stack on the Mac. Bring-up order and checks: [`observability/README.md`](observability/README.md).
+
 ## Prerequisites
 
 | Tool | Purpose |

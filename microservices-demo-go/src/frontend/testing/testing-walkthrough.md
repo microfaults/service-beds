@@ -3,7 +3,7 @@
 This guide explains how to verify the new Go/REST Frontend service using the included Mock Server.
 
 ## Prerequisites
-- **Go 1.25+** (if running locally)
+- **Go 1.27.3+** (if running locally)
 - **Docker** (if running via containers)
 - Terminal Access
 

@@ -16,3 +16,5 @@ src/productcatalogservice/productcatalogservice
 src/recommendationservice/recommendationservice
 src/shippingservice/shippingservice
 src/shoppingassistantservice/shoppingassistantservice
+# Lab endpoints (Mac gateway address); copy from lab.env.example
+kubernetes-manifests/lab.env

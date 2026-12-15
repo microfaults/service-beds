@@ -6,48 +6,20 @@ data:
   prometheus.yml: |
     global:
       scrape_interval: 10s
+    # One file per bed service (ConfigMap prometheus-scrape-services); an overlay
+    # replaces a single key when a service moves behind the atroposd sidecar.
+    scrape_config_files:
+      - /etc/prometheus/scrape.d/*.yml
     scrape_configs:
-      - job_name: 'otel-collector'
+      - job_name: otel-agent
         static_configs:
-          - targets: ['otel-collector:8889']
-      - job_name: 'adservice'
-        static_configs:
-          - targets: ['adservice:9555']
-      - job_name: 'cartservice'
-        static_configs:
-          - targets: ['cartservice:7070']
-      - job_name: 'checkoutservice'
-        static_configs:
-          - targets: ['checkoutservice:5050']
-      - job_name: 'currencyservice'
-        static_configs:
-          - targets: ['currencyservice:7000']
-      - job_name: 'emailservice'
-        static_configs:
-          # Service port is 5000 (targetPort 8080); scraping :8080 on the
-          # Service DNS name dials a port the Service does not expose.
-          - targets: ['emailservice:5000']
-      - job_name: 'frontend'
-        static_configs:
-          - targets: ['frontend:80']
-      - job_name: 'paymentservice'
-        static_configs:
-          - targets: ['paymentservice:50051']
-      - job_name: 'productcatalogservice'
-        static_configs:
-          - targets: ['productcatalogservice:3550']
-      - job_name: 'recommendationservice'
-        static_configs:
-          - targets: ['recommendationservice:8080']
-      - job_name: 'shippingservice'
-        static_configs:
-          - targets: ['shippingservice:50051']
-      # Disabled by default: shoppingassistantservice runs in mock mode for
-      # local demos. Uncomment to enable scraping when LLM/AlloyDB backends
-      # are wired and the service is exercising real traffic.
-      # - job_name: 'shoppingassistantservice'
-      #   static_configs:
-      #     - targets: ['shoppingassistantservice:80']
+          - targets: ['otel-collector:8888']
+      # The gateway on the Mac: spanmetrics + servicegraph with exemplars.
+      # Target rendered from MAC_GATEWAY_ADDR by the gateway-sd init container.
+      - job_name: otel-gateway
+        file_sd_configs:
+          - files: ['/etc/prometheus/sd/gateway.json']
+            refresh_interval: 30s
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -62,29 +34,60 @@ spec:
       labels:
         app: prometheus
     spec:
+      initContainers:
+        - name: gateway-sd
+          image: busybox:1.37.0
+          env:
+            - name: MAC_GATEWAY_ADDR
+              valueFrom:
+                configMapKeyRef:
+                  name: lab-endpoints
+                  key: MAC_GATEWAY_ADDR
+          command:
+            - sh
+            - -c
+            - |
+              printf '[{"targets":["%s:8889"]}]\n' "$MAC_GATEWAY_ADDR" > /etc/prometheus/sd/gateway.json
+              cat /etc/prometheus/sd/gateway.json
+          volumeMounts:
+            - name: prometheus-sd
+              mountPath: /etc/prometheus/sd
       containers:
         - name: prometheus
           image: prom/prometheus:v2.53.0
           args:
-            - "--config.file=/etc/prometheus/prometheus.yml"
+            - "--config.file=/etc/prometheus/config/prometheus.yml"
+            - "--storage.tsdb.path=/prometheus"
+            - "--enable-feature=exemplar-storage"
           volumeMounts:
             - name: prometheus-config-vol
-              mountPath: /etc/prometheus
+              mountPath: /etc/prometheus/config
+            - name: prometheus-scrape-services
+              mountPath: /etc/prometheus/scrape.d
+            - name: prometheus-sd
+              mountPath: /etc/prometheus/sd
           ports:
             - containerPort: 9090
       volumes:
         - name: prometheus-config-vol
           configMap:
             name: prometheus-conf
+        - name: prometheus-scrape-services
+          configMap:
+            name: prometheus-scrape-services
+        - name: prometheus-sd
+          emptyDir: {}
 ---
 apiVersion: v1
 kind: Service
 metadata:
   name: prometheus
 spec:
-  type: ClusterIP
+  # NodePort 30090: Grafana on the Mac reads http://10.0.0.250:30090 (lab LAN only).
+  type: NodePort
   ports:
     - port: 9090
       targetPort: 9090
+      nodePort: 30090
   selector:
     app: prometheus

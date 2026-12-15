@@ -1,0 +1,15 @@
+# Expose the sidecar control port on the Service so Prometheus can scrape it
+# by DNS name (recommendationservice:16020). Not in ATROPOSD_INBOUND_PORTS,
+# so it is never redirected.
+apiVersion: v1
+kind: Service
+metadata:
+  name: recommendationservice
+spec:
+  ports:
+    - name: http
+      port: 8080
+      targetPort: 8080
+    - name: atropos
+      port: 16020
+      targetPort: 16020

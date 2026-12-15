@@ -1,36 +1,192 @@
+# OpenTelemetry Collector *agent* (one per node). Receives OTLP from the SDK
+# and the atroposd sidecars, tails every container log under /var/log/pods,
+# decorates with k8s metadata and forwards traces + logs to the gateway on
+# the Mac (MAC_GATEWAY_ADDR from the lab-endpoints ConfigMap, generated from
+# lab.env). Metrics stay pull-based: Prometheus scrapes the services and the
+# gateway's spanmetrics endpoint directly.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: otel-collector-conf
 data:
-  otel-collector-config.yaml: |
+  config.yaml: |
+    extensions:
+      health_check:
+        endpoint: 0.0.0.0:13133
+      file_storage:
+        directory: /var/lib/otelcol
+        create_directory: true
+
     receivers:
       otlp:
         protocols:
           grpc:
+            endpoint: 0.0.0.0:4317
           http:
+            endpoint: 0.0.0.0:4318
+      filelog:
+        include:
+          - /var/log/pods/*/*/*.log
+        exclude:
+          - /var/log/pods/default_otel-collector-*/*/*.log
+        start_at: end
+        include_file_path: true
+        include_file_name: false
+        storage: file_storage
+        operators:
+          # containerd/CRI-O/docker log formats + k8s metadata from the path
+          # (k8s.pod.name, k8s.namespace.name, k8s.container.name, k8s.pod.uid).
+          - type: container
+            id: container-parser
+            add_metadata_from_filepath: true
+          # Bed services that log logrus JSON: {"timestamp","severity","message",
+          # ..., "trace_id","span_id"}. Non-JSON lines (atroposd slog text,
+          # std log) pass through untouched because of the guards.
+          - type: json_parser
+            id: json-body
+            if: 'body matches "^\\{"'
+            parse_from: body
+            parse_to: attributes
+          - type: time_parser
+            id: json-time
+            if: 'attributes.timestamp != nil'
+            parse_from: attributes.timestamp
+            layout_type: gotime
+            layout: '2006-01-02T15:04:05.999999999Z07:00'
+          - type: severity_parser
+            id: json-severity
+            if: 'attributes.severity != nil'
+            parse_from: attributes.severity
+          - type: trace_parser
+            id: json-trace
+            if: 'attributes.trace_id != nil && attributes.span_id != nil'
+            trace_id:
+              parse_from: attributes.trace_id
+            span_id:
+              parse_from: attributes.span_id
+          - type: move
+            id: json-message-to-body
+            if: 'attributes.message != nil'
+            from: attributes.message
+            to: body
+
+    processors:
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 400
+        spike_limit_mib: 100
+      k8sattributes:
+        auth_type: serviceAccount
+        passthrough: false
+        filter:
+          node_from_env_var: K8S_NODE_NAME
+        extract:
+          metadata:
+            - k8s.namespace.name
+            - k8s.pod.name
+            - k8s.pod.uid
+            - k8s.node.name
+            - k8s.deployment.name
+          labels:
+            # Bed pods are labelled app=<service>; gives filelog records a
+            # service.name. Never overrides a service.name the SDK already set.
+            - tag_name: service.name
+              key: app
+              from: pod
+        pod_association:
+          - sources:
+              - from: resource_attribute
+                name: k8s.pod.uid
+          - sources:
+              - from: resource_attribute
+                name: k8s.pod.ip
+          - sources:
+              - from: connection
+      resourcedetection:
+        detectors: [env, k8snode]
+        override: false
+        timeout: 5s
+        k8snode:
+          auth_type: serviceAccount
+          node_from_env_var: K8S_NODE_NAME
+      batch:
+        timeout: 1s
+        send_batch_size: 1024
+
     exporters:
-      otlp/tempo:
-        endpoint: "tempo:4317"
+      otlp/gateway:
+        endpoint: ${env:MAC_GATEWAY_ADDR}:4317
         tls:
           insecure: true
-      prometheus:
-        endpoint: "0.0.0.0:8889"
-    connectors:
-      spanmetrics:
+        sending_queue:
+          enabled: true
+          queue_size: 5000
+        retry_on_failure:
+          enabled: true
+          initial_interval: 5s
+          max_interval: 30s
+          max_elapsed_time: 300s
+      # Optional: add to a pipeline's exporters list to see what leaves the node.
+      debug:
+        verbosity: basic
+
     service:
+      extensions: [health_check, file_storage]
+      telemetry:
+        metrics:
+          level: normal
+          readers:
+            - pull:
+                exporter:
+                  prometheus:
+                    host: 0.0.0.0
+                    port: 8888
       pipelines:
         traces:
           receivers: [otlp]
-          exporters: [spanmetrics, otlp/tempo]
-        metrics:
-          receivers: [spanmetrics]
-          exporters: [prometheus]
+          processors: [memory_limiter, k8sattributes, resourcedetection, batch]
+          exporters: [otlp/gateway]
+        logs:
+          receivers: [otlp, filelog]
+          processors: [memory_limiter, k8sattributes, resourcedetection, batch]
+          exporters: [otlp/gateway]
 ---
-apiVersion: apps/v1
-kind: Deployment
+apiVersion: v1
+kind: ServiceAccount
 metadata:
   name: otel-collector
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: otel-collector
+rules:
+  - apiGroups: [""]
+    resources: [pods, namespaces, nodes]
+    verbs: [get, watch, list]
+  - apiGroups: [apps]
+    resources: [replicasets]
+    verbs: [get, watch, list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: otel-collector
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: otel-collector
+subjects:
+  - kind: ServiceAccount
+    name: otel-collector
+    namespace: default
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: otel-collector
+  labels:
+    app: otel-collector
 spec:
   selector:
     matchLabels:
@@ -40,28 +196,74 @@ spec:
       labels:
         app: otel-collector
     spec:
+      serviceAccountName: otel-collector
+      # Root: /var/log/pods/*/*/*.log are root-readable only on k3s.
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
       containers:
         - name: otel-collector
-          image: otel/opentelemetry-collector-contrib:0.100.0
+          image: otel/opentelemetry-collector-contrib:0.136.0
           args:
-            - "--config=/conf/otel-collector-config.yaml"
+            - "--config=/conf/config.yaml"
+          env:
+            - name: K8S_NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: MAC_GATEWAY_ADDR
+              valueFrom:
+                configMapKeyRef:
+                  name: lab-endpoints
+                  key: MAC_GATEWAY_ADDR
+          ports:
+            - containerPort: 4317
+              name: otlp-grpc
+            - containerPort: 4318
+              name: otlp-http
+            - containerPort: 8888
+              name: self-metrics
+            - containerPort: 13133
+              name: health
+          readinessProbe:
+            httpGet:
+              path: /
+              port: 13133
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              memory: 512Mi
           volumeMounts:
             - name: otel-collector-config-vol
               mountPath: /conf
-          ports:
-            - containerPort: 4317
-            - containerPort: 4318
-            - containerPort: 8889
+            - name: varlogpods
+              mountPath: /var/log/pods
+              readOnly: true
+            - name: otelcol-storage
+              mountPath: /var/lib/otelcol
       volumes:
         - name: otel-collector-config-vol
           configMap:
             name: otel-collector-conf
+        - name: varlogpods
+          hostPath:
+            path: /var/log/pods
+            type: Directory
+        - name: otelcol-storage
+          hostPath:
+            path: /var/lib/otelcol-agent
+            type: DirectoryOrCreate
 ---
+# Keeps the name every service manifest already uses (COLLECTOR_SERVICE_ADDR).
 apiVersion: v1
 kind: Service
 metadata:
   name: otel-collector
 spec:
+  internalTrafficPolicy: Local
   ports:
     - name: otlp-grpc
       port: 4317
@@ -69,8 +271,8 @@ spec:
     - name: otlp-http
       port: 4318
       targetPort: 4318
-    - name: prometheus
-      port: 8889
-      targetPort: 8889
+    - name: self-metrics
+      port: 8888
+      targetPort: 8888
   selector:
     app: otel-collector

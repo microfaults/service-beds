@@ -1,0 +1,118 @@
+# Gateway collector on the Mac. Every span feeds spanmetrics + servicegraph
+# (RED metrics must see 100% of traffic); storage in Tempo is tail-sampled:
+# traces with atropos.* spans or an ERROR status are always kept, the rest at
+# 20%. Logs go to Loki's native OTLP endpoint.
+extensions:
+  health_check:
+    endpoint: 0.0.0.0:13133
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 1024
+    spike_limit_mib: 256
+  batch:
+    timeout: 1s
+    send_batch_size: 2048
+  tail_sampling:
+    decision_wait: 30s
+    num_traces: 50000
+    expected_new_traces_per_sec: 200
+    policies:
+      - name: keep-atropos
+        type: ottl_condition
+        ottl_condition:
+          error_mode: ignore
+          span:
+            - 'attributes["atropos.fault.type"] != nil'
+            - 'attributes["atropos.fault.id"] != nil'
+            - 'IsMatch(name, "^atropos\\.")'
+      - name: keep-errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: baseline
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 20
+
+connectors:
+  forward: {}
+  spanmetrics:
+    # namespace "" keeps the names the dashboards use: calls_total,
+    # duration_milliseconds_bucket (unit ms). Labels: service_name, span_name,
+    # span_kind, status_code + the two HTTP dimensions below.
+    namespace: ""
+    histogram:
+      unit: ms
+      explicit:
+        buckets: [2ms, 5ms, 10ms, 25ms, 50ms, 100ms, 250ms, 500ms, 1s, 2s, 5s, 10s]
+    dimensions:
+      - name: http.request.method
+      - name: http.response.status_code
+    exemplars:
+      enabled: true
+      max_per_data_point: 5
+    metrics_flush_interval: 15s
+  servicegraph:
+    latency_histogram_buckets: [10ms, 50ms, 100ms, 250ms, 500ms, 1s, 2s, 5s]
+    dimensions: []
+    store:
+      ttl: 10s
+      max_items: 5000
+
+exporters:
+  otlp/tempo:
+    endpoint: tempo:4317
+    tls:
+      insecure: true
+  otlphttp/loki:
+    endpoint: http://loki:3100/otlp
+    tls:
+      insecure: true
+  prometheus:
+    endpoint: 0.0.0.0:8889
+    enable_open_metrics: true   # exemplars need the OpenMetrics exposition
+    metric_expiration: 5m
+    resource_to_telemetry_conversion:
+      enabled: false
+  # Optional: add to a pipeline to print what arrives.
+  debug:
+    verbosity: basic
+
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      level: normal
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 0.0.0.0
+                port: 8888
+  pipelines:
+    traces/ingest:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [spanmetrics, servicegraph, forward]
+    traces/store:
+      receivers: [forward]
+      processors: [tail_sampling, batch]
+      exporters: [otlp/tempo]
+    metrics/derived:
+      receivers: [spanmetrics, servicegraph]
+      processors: [batch]
+      exporters: [prometheus]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, batch]
+      exporters: [otlphttp/loki]

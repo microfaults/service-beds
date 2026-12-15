@@ -28,11 +28,22 @@ resources:
  - shippingservice.yaml
  - shoppingassistantservice.yaml
  - otel-collector.yaml
- - tempo.yaml
  - prometheus.yaml
- - grafana.yaml
- - grafana-dashboards.yaml
+ - prometheus-scrape-services.yaml
  - kafka.yaml
+# MAC_GATEWAY_ADDR for the collector agent and Prometheus (lab.env is
+# git-ignored; copy lab.env.example first — kustomize refuses to build without it).
+configMapGenerator:
+  - name: lab-endpoints
+    envs:
+      - lab.env
+generatorOptions:
+  disableNameSuffixHash: true
+patches:
+  - path: otel-env-patch.yaml
+    target:
+      kind: Deployment
+      name: ^(adservice|cartservice|checkoutservice|currencyservice|emailservice|frontend|paymentservice|productcatalogservice|recommendationservice|shippingservice|shoppingassistantservice)$
 # components:
 # - ../kustomize/components/cymbal-branding
 # - ../kustomize/components/google-cloud-operations
