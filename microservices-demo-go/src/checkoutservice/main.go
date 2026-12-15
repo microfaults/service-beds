@@ -190,7 +190,14 @@ func (cs *checkoutService) handlePlaceOrder(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	_ = cs.emptyUserCart(req.UserID)
+	if err := cs.emptyUserCart(req.UserID); err != nil {
+		// Retry once, as upstream does: a transient failure here would
+		// otherwise leave an already-paid-for cart behind. A second failure
+		// is only logged; the order itself does not fail on it.
+		if err := cs.emptyUserCart(req.UserID); err != nil {
+			log.Warnf("failed to empty cart for user %q after retry: %+v", req.UserID, err)
+		}
+	}
 
 	orderResult := &models.OrderResult{
 		OrderID:            orderID.String(),
