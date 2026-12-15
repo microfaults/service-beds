@@ -33,7 +33,8 @@ extract() {
   cat << 'EOF'
 set -euo pipefail
 NS=faults-lab
-SENT=()
+BUILT=()
+SCALED=0
 PY=fake_py
 WORKLOADS_PY=unused
 RESTART_PY=unused

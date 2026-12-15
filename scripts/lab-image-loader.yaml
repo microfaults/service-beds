@@ -1,10 +1,12 @@
-# Transient pod that imports images into k3s's containerd without sudo.
-# scripts/lab-up.sh load creates it, streams `docker save` from the Mac into
-#   kubectl -n faults-lab exec -i image-loader -- \
-#     ctr -a /run/k3s/containerd/containerd.sock -n k8s.io images import -
-# and deletes it again when it exits (also on failure or Ctrl-C). It is the
-# only object in faults-lab with a hostPath; it is not part of the rendered
-# stack and never runs longer than an hour (activeDeadlineSeconds).
+# Transient pod that reads what is in k3s's containerd, without sudo.
+# scripts/lab-up.sh starts it to see which of the lab's image tags the box
+# holds (before a build, and before an apply that did not build), runs
+#   kubectl -n faults-lab exec -i image-loader -c ctr -- ctr -a <socket> -n k8s.io ...
+# in it and deletes it again when it exits (also on failure or Ctrl-C). Its
+# 100m of CPU fits beside the running stack; the images themselves are built
+# and imported by pod lab-builder (scripts/lab-builder.yaml). The containerd
+# socket is its only hostPath; it is not part of the rendered stack and never
+# runs longer than an hour (activeDeadlineSeconds).
 apiVersion: v1
 kind: Pod
 metadata:

@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Cross-build the bed images and the atropos daemon images for the k3s host.
-# scripts/lab-up.sh calls it to build the bed images for namespace faults-lab;
-# that is the current deploy path, and it loads images without sudo.
+# Cross-build the bed images and the atropos daemon images with Docker on this
+# machine. The lab box does not use it: scripts/lab-up.sh builds the lab's
+# images on the box itself. What is left here is a local build of the bed
+# images and the only build of the atroposd, atropos-init and atropos-agent
+# images.
 #
 #   scripts/lab-images.sh                                   # build only (default)
 #   ONLY_BED=1 scripts/lab-images.sh                        # the 11 bed images only (skip atroposd/atropos-init/atropos-agent)
 #   IMPORT=1 K3S_SSH=<user>@<host> scripts/lab-images.sh    # LEGACY (retired VMs): build, then import with sudo on the target
-#   TAG_<service>=<tag> ...                                 # per-service tag (lab-up.sh sets all 11)
+#   TAG_<service>=<tag> ...                                 # per-service tag
 #   PLATFORM=linux/arm64 ...                                # if `uname -m` on the host is aarch64
 #
 # Builder stages run natively: the bed Dockerfiles declare
@@ -41,7 +43,7 @@ SERVICES=(adservice cartservice/src checkoutservice currencyservice emailservice
 images=()
 for svc in "${SERVICES[@]}"; do
   name="${svc%%/*}"
-  tag_var="TAG_$name"          # per-service override (lab-up.sh), else $TAG
+  tag_var="TAG_$name"          # per-service override, else $TAG
   tag="${!tag_var:-$TAG}"
   echo "==> $name:$tag ($PLATFORM, builder $NATIVE)"
   docker buildx build --platform "$PLATFORM" --provenance=false --build-arg BUILDPLATFORM="$NATIVE" --load -t "$name:$tag" "$BED/src/$svc"

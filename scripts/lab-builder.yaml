@@ -1,0 +1,82 @@
+# Transient pod that builds the lab's images on the k3s box and imports them
+# into k3s's containerd, without sudo and without a registry.
+# scripts/lab-up.sh build creates it after scaling the Deployments down (its
+# CPU does not fit beside the running stack) and deletes it when it exits,
+# also on failure or Ctrl-C.
+#
+#   buildkitd  rootless BuildKit. lab-up.sh streams each build context into
+#              /work as a tar and runs buildctl here; the image comes out as
+#              an OCI archive in /work.
+#   ctr        imports that archive through the containerd socket, the pod's
+#              only hostPath.
+#
+# It is not part of the rendered stack and never runs longer than two hours
+# (activeDeadlineSeconds). Rootless BuildKit needs unprivileged user
+# namespaces on the node and runs without seccomp and AppArmor confinement.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: lab-builder
+  namespace: faults-lab
+  labels:
+    app: lab-builder
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 7200
+  terminationGracePeriodSeconds: 5
+  automountServiceAccountToken: false
+  containers:
+    - name: buildkitd
+      image: moby/buildkit:v0.35.2-rootless@sha256:0d706fe3ed5604c894881c3c2b15a15f786f90520c3e40d3954b93c03db52585
+      imagePullPolicy: IfNotPresent
+      args: ["--oci-worker-no-process-sandbox"]
+      readinessProbe:
+        exec:
+          command: ["buildctl", "debug", "workers"]
+        periodSeconds: 3
+      securityContext:
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: Unconfined
+        appArmorProfile:
+          type: Unconfined
+      resources:
+        requests:
+          cpu: "1"
+          memory: 1Gi
+        limits:
+          cpu: 3200m
+          memory: 4Gi
+      volumeMounts:
+        - name: buildkit-state
+          mountPath: /home/user/.local/share/buildkit
+        - name: work
+          mountPath: /work
+    - name: ctr
+      image: docker:27.5.1-dind
+      imagePullPolicy: IfNotPresent
+      command: ["sleep", "7200"]
+      securityContext:
+        runAsUser: 0
+      resources:
+        requests:
+          cpu: 100m
+          memory: 128Mi
+        limits:
+          cpu: 200m
+          memory: 256Mi
+      volumeMounts:
+        - name: containerd-sock
+          mountPath: /run/k3s/containerd/containerd.sock
+        - name: work
+          mountPath: /work
+  volumes:
+    - name: buildkit-state
+      emptyDir: {}
+    - name: work
+      emptyDir: {}
+    - name: containerd-sock
+      hostPath:
+        path: /run/k3s/containerd/containerd.sock
+        type: Socket
